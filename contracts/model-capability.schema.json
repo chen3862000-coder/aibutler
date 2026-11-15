@@ -1,0 +1,53 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://aibutler.local/schemas/model-capability.schema.json",
+  "title": "AIButler Model Capability",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["name", "version", "kind", "protocol", "endpoint", "inputSchema", "outputSchema", "usage"],
+  "properties": {
+    "name": { "type": "string", "pattern": "^[a-z][a-z0-9-]{1,62}$" },
+    "version": { "type": "string", "minLength": 1 },
+    "kind": { "enum": ["llm", "embedding", "multimodal", "classification", "detection", "reranking", "custom"] },
+    "protocol": { "enum": ["openai-v1", "kserve-v1", "http-json-v1"] },
+    "endpoint": { "type": "string", "format": "uri" },
+    "modalities": { "type": "array", "uniqueItems": true, "items": { "enum": ["text", "image", "audio", "video"] } },
+    "streaming": { "type": "boolean", "default": false },
+    "inputSchema": { "type": "object" },
+    "outputSchema": { "type": "object" },
+    "limits": {
+      "type": "object",
+      "properties": {
+        "maxInputBytes": { "type": "integer", "minimum": 1 },
+        "maxTokens": { "type": "integer", "minimum": 1 },
+        "maxConcurrency": { "type": "integer", "minimum": 1 }
+      },
+      "additionalProperties": false
+    },
+    "embedding": {
+      "type": "object",
+      "properties": { "dimensions": { "type": "integer", "minimum": 1 }, "normalized": { "type": "boolean" } },
+      "required": ["dimensions", "normalized"],
+      "additionalProperties": false
+    },
+    "usage": {
+      "type": "object",
+      "required": ["unit", "source"],
+      "properties": {
+        "unit": { "enum": ["tokens", "requests", "images", "audio-seconds", "cpu-seconds", "custom"] },
+        "source": { "enum": ["provider-reported", "platform-estimated", "model-reported", "not-available"] }
+      },
+      "additionalProperties": false
+    },
+    "dataPolicy": {
+      "type": "object",
+      "properties": {
+        "dataClass": { "enum": ["public", "internal", "confidential", "regulated"] },
+        "externalProviderAllowed": { "type": "boolean", "default": false },
+        "rawPayloadLogging": { "const": false }
+      },
+      "required": ["dataClass", "externalProviderAllowed", "rawPayloadLogging"],
+      "additionalProperties": false
+    }
+  }
+}

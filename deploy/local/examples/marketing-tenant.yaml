@@ -1,0 +1,56 @@
+apiVersion: kmaas.aibutler.dev/v1alpha1
+kind: Tenant
+metadata:
+  name: marketing
+spec:
+  displayName: Local Marketing Tenant
+  enabled: true
+  isolationProfile: shared-namespace
+  allowedModels:
+    - chat-local
+    - chat-kserve-demo
+    - embedding-default
+    - vision-standard
+    - mobilenet-classifier
+  modelGrants:
+    - name: chat-marketing
+      modelServiceRef: tenant-marketing/chat-local
+      enabled: true
+    - name: deepseek-chat
+      modelServiceRef: provider/deepseek
+      enabled: true
+      externalProviderAllowed: true
+    - name: chat-local
+      modelServiceRef: aibutler-models/llm-host-proxy
+      enabled: true
+    - name: embedding-minilm
+      modelServiceRef: aibutler-models/embedding-minilm
+      enabled: true
+    - name: chat-kserve-demo
+      modelServiceRef: aibutler-models/mock-llm
+      enabled: true
+    - name: embedding-default
+      modelServiceRef: aibutler-models/embedding-demo
+      enabled: true
+    - name: vision-standard
+      modelServiceRef: aibutler-models/multimodal-demo
+      enabled: true
+    - name: mobilenet-classifier
+      modelServiceRef: aibutler-models/mobilenet-demo
+      enabled: true
+  maxGpu: 1
+  tokensPerMinute: 6000
+  monthlyTokenBudget: 200000
+  allowedPrincipals:
+    - local-dev
+  budgetUsdMonthly: 5
+  maxPods: 20
+  maxServices: 20
+  maxPvcs: 10
+  deletionPolicy: retain
+  resources:
+    requestsCpu: "2"
+    requestsMemory: 4Gi
+    limitsCpu: "4"
+    limitsMemory: 8Gi
+    requestsStorage: 20Gi

@@ -1,0 +1,222 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: envoy-config
+data:
+  envoy.yaml: |
+    static_resources:
+      listeners:
+        - name: inference_listener
+          address:
+            socket_address: { address: 0.0.0.0, port_value: 8080 }
+          filter_chains:
+            - filters:
+                - name: envoy.filters.network.http_connection_manager
+                  typed_config:
+                    "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+                    stat_prefix: aibutler_ingress
+                    access_log:
+                      - name: envoy.access_loggers.stdout
+                        typed_config:
+                          "@type": type.googleapis.com/envoy.extensions.access_loggers.stream.v3.StdoutAccessLog
+                          log_format:
+                            json_format:
+                              request_id: "%REQ(X-REQUEST-ID)%"
+                              method: "%REQ(:METHOD)%"
+                              path: "%REQ(X-ENVOY-ORIGINAL-PATH?:PATH)%"
+                              response_code: "%RESPONSE_CODE%"
+                              duration_ms: "%DURATION%"
+                              upstream: "%UPSTREAM_CLUSTER%"
+                    codec_type: AUTO
+                    use_remote_address: true
+                    normalize_path: true
+                    request_timeout: 120s
+                    stream_idle_timeout: 300s
+                    route_config:
+                      name: inference_routes
+                      virtual_hosts:
+                        - name: aibutler
+                          domains: ["*"]
+                          routes:
+                            - match: { prefix: "/custom/mobilenet-classifier" }
+                              route:
+                                cluster: custom_mobilenet_classifier
+                                prefix_rewrite: "/v1/predict"
+                                timeout: 30s
+                            - match: { prefix: "/v1/" }
+                              route:
+                                cluster: litellm
+                                timeout: 120s
+                                upgrade_configs:
+                                  - upgrade_type: websocket
+                            - match: { prefix: "/" }
+                              direct_response: { status: 404 }
+                    http_filters:
+                      - name: envoy.filters.http.lua
+                        typed_config:
+                          "@type": type.googleapis.com/envoy.extensions.filters.http.lua.v3.Lua
+                          default_source_code:
+                            inline_string: |
+                              function envoy_on_request(handle)
+                                local auth = handle:headers():get("authorization")
+                                if auth then
+                                  handle:headers():add("x-aibutler-client-auth", auth)
+                                  handle:headers():remove("authorization")
+                                end
+                              end
+                      - name: envoy.filters.http.ext_authz
+                        typed_config:
+                          "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthz
+                          transport_api_version: V3
+                          failure_mode_allow: false
+                          clear_route_cache: true
+                          include_peer_certificate: false
+                          with_request_body:
+                            max_request_bytes: 8388608
+                            allow_partial_message: false
+                            pack_as_bytes: true
+                          status_on_error: { code: ServiceUnavailable }
+                          http_service:
+                            server_uri:
+                              uri: http://gateway-auth:8080
+                              cluster: gateway_auth
+                              timeout: 5s
+                            path_prefix: /v1/authz
+                            authorization_request:
+                              allowed_headers:
+                                patterns:
+                                  - exact: x-aibutler-client-auth
+                                  - exact: content-type
+                                  - exact: x-envoy-original-path
+                                  - exact: x-aibutler-logical-model
+                            authorization_response:
+                              allowed_client_headers:
+                                patterns:
+                                  - exact: x-aibutler-tenant-id
+                                  - exact: x-aibutler-principal-id
+                                  - exact: x-aibutler-logical-model
+                                  - exact: authorization
+                              allowed_upstream_headers:
+                                patterns:
+                                  - exact: x-aibutler-tenant-id
+                                  - exact: x-aibutler-principal-id
+                                  - exact: x-aibutler-logical-model
+                                  - exact: authorization
+                      - name: envoy.filters.http.local_ratelimit
+                        typed_config:
+                          "@type": type.googleapis.com/envoy.extensions.filters.http.local_ratelimit.v3.LocalRateLimit
+                          stat_prefix: aibutler_local
+                          token_bucket:
+                            max_tokens: 30
+                            tokens_per_fill: 10
+                            fill_interval: 1s
+                          filter_enabled:
+                            runtime_key: aibutler_local_rate_limit_enabled
+                            default_value: { numerator: 100, denominator: HUNDRED }
+                          filter_enforced:
+                            runtime_key: aibutler_local_rate_limit_enforced
+                            default_value: { numerator: 100, denominator: HUNDRED }
+                      - name: envoy.filters.http.router
+                        typed_config:
+                          "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+      clusters:
+        - name: litellm
+          type: STRICT_DNS
+          connect_timeout: 5s
+          lb_policy: ROUND_ROBIN
+          load_assignment:
+            cluster_name: litellm
+            endpoints:
+              - lb_endpoints:
+                  - endpoint:
+                      address: { socket_address: { address: litellm, port_value: 4000 } }
+        - name: gateway_auth
+          type: STRICT_DNS
+          connect_timeout: 1s
+          lb_policy: ROUND_ROBIN
+          load_assignment:
+            cluster_name: gateway_auth
+            endpoints:
+              - lb_endpoints:
+                  - endpoint:
+                      address: { socket_address: { address: gateway-auth, port_value: 8080 } }
+        - name: custom_mobilenet_classifier
+          type: STRICT_DNS
+          connect_timeout: 5s
+          lb_policy: ROUND_ROBIN
+          load_assignment:
+            cluster_name: custom_mobilenet_classifier
+            endpoints:
+              - lb_endpoints:
+                  - endpoint:
+                      address:
+                        socket_address:
+                          address: mobilenet-demo-predictor.aibutler-models.svc.cluster.local
+                          port_value: 80
+    overload_manager:
+      refresh_interval: 0.25s
+      resource_monitors:
+        - name: envoy.resource_monitors.global_downstream_max_connections
+          typed_config:
+            "@type": type.googleapis.com/envoy.extensions.resource_monitors.downstream_connections.v3.DownstreamConnectionsConfig
+            max_active_downstream_connections: 1000
+    admin:
+      address:
+        socket_address: { address: 0.0.0.0, port_value: 9901 }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: envoy
+spec:
+  type: ClusterIP
+  selector:
+    app: envoy
+  ports:
+    - name: inference
+      port: 8080
+      targetPort: 8080
+    - name: admin
+      port: 9901
+      targetPort: 9901
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: envoy
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: envoy
+  template:
+    metadata:
+      labels:
+        app: envoy
+    spec:
+      containers:
+        - name: envoy
+          image: envoyproxy/envoy:v1.36.7
+          args: ["-c", "/etc/envoy/envoy.yaml", "--service-cluster", "aibutler"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            runAsNonRoot: true
+            runAsUser: 10001
+            capabilities: { drop: ["ALL"] }
+            seccompProfile: { type: RuntimeDefault }
+          ports:
+            - containerPort: 8080
+            - name: admin
+              containerPort: 9901
+          volumeMounts:
+            - name: config
+              mountPath: /etc/envoy
+          readinessProbe:
+            tcpSocket: { port: 8080 }
+          resources:
+            requests: { cpu: 100m, memory: 128Mi }
+            limits: { cpu: 500m, memory: 512Mi }
+      volumes:
+        - name: config
+          configMap:
+            name: envoy-config

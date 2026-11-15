@@ -1,0 +1,56 @@
+[build-system]
+requires = ["setuptools>=75"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "aibutler-kmaas"
+version = "0.1.0"
+description = "Research MaaS management API, operator, and model adapters"
+requires-python = ">=3.12,<3.14"
+dependencies = [
+  "fastapi>=0.115,<1",
+  "httpx>=0.28,<1",
+  "kopf>=1.38,<2",
+  "kubernetes>=32,<35",
+  "pydantic>=2.10,<3",
+  "PyYAML>=6,<7",
+  "psycopg[binary]>=3.2,<4",
+  "PyJWT[crypto]>=2.9,<3",
+  "redis>=5.2,<7",
+  "prometheus-client>=0.21,<1",
+  "uvicorn[standard]>=0.34,<1",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8.3,<9",
+  "pytest-asyncio>=0.25,<1",
+  "ruff>=0.9,<1",
+]
+vision = [
+  "numpy>=2,<3",
+  "onnxruntime>=1.20,<2",
+  "pillow>=11,<12",
+]
+embedding = [
+  "numpy>=2,<3",
+  "onnxruntime>=1.20,<2",
+  "tokenizers>=0.20,<1",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+markers = [
+  "integration: requires downloaded model artifacts",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+
+[tool.setuptools.packages.find]
+where = ["src"]

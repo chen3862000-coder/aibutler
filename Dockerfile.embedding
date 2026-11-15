@@ -1,0 +1,32 @@
+# Build the real MiniLM embedding image.
+#
+# The model snapshot is supplied as a Docker named build context so the weights
+# stay outside git while remaining reproducible:
+#
+#   docker build -f Dockerfile.embedding \
+#     --build-context models=/Volumes/ORICO/Models/all-MiniLM-L6-v2 \
+#     -t aibutler/minilm-embedding:dev .
+FROM python:3.12-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    MODEL_PATH=/models/model_qint8_arm64.onnx \
+    TOKENIZER_PATH=/models/tokenizer.json
+
+RUN groupadd --system --gid 10001 aibutler \
+    && useradd --system --uid 10001 --gid 10001 --home-dir /home/aibutler --create-home aibutler
+
+WORKDIR /app
+COPY pyproject.toml README.md ./
+RUN pip install --no-cache-dir "numpy>=2,<3" "onnxruntime>=1.20,<2" "tokenizers>=0.20,<1" \
+    "fastapi>=0.115,<1" "uvicorn[standard]>=0.34,<1"
+
+COPY --from=models onnx/model_qint8_arm64.onnx /models/model_qint8_arm64.onnx
+COPY --from=models tokenizer.json /models/tokenizer.json
+
+COPY src ./src
+RUN chown -R 10001:10001 /models /app
+
+USER 10001:10001
+EXPOSE 8080
+CMD ["uvicorn", "model_services.embedding:app", "--host", "0.0.0.0", "--port", "8080", "--app-dir", "src"]

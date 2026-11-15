@@ -1,0 +1,32 @@
+# Optional tenant authorization/limit overrides.
+#
+# These are NOT part of the default kustomization because they narrow access and
+# would change the default demo behaviour. Apply them explicitly:
+#
+#   kubectl apply -f deploy/local/examples/marketing-policy.yaml
+#
+# Both resources must live in the owning tenant namespace (`tenant-marketing`).
+apiVersion: kmaas.aibutler.dev/v1alpha1
+kind: TenantQuota
+metadata:
+  name: marketing-default
+  namespace: tenant-marketing
+spec:
+  # Gateway-enforced overrides; tenant CR values are the fallback.
+  tokensPerMinute: 6000
+  monthlyTokenBudget: 200000
+  maxRequestsPerMinute: 60
+---
+apiVersion: kmaas.aibutler.dev/v1alpha1
+kind: ModelAccessPolicy
+metadata:
+  name: marketing-chat-only
+  namespace: tenant-marketing
+spec:
+  # Only these granted models may be called.
+  modelNames:
+    - chat-marketing
+  # Optional: restrict callers to specific principals that already belong to the
+  # tenant (allowedPrincipals or members). Omit to allow any tenant principal.
+  allowedPrincipals:
+    - local-dev

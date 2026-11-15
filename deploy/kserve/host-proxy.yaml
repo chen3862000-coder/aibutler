@@ -1,0 +1,46 @@
+apiVersion: serving.kserve.io/v1beta1
+kind: InferenceService
+metadata:
+  name: llm-host-proxy
+  namespace: aibutler-models
+  annotations:
+    serving.kserve.io/deploymentMode: Standard
+spec:
+  predictor:
+    serviceAccountName: model-host-proxy
+    minReplicas: 1
+    maxReplicas: 1
+    containers:
+      - name: kserve-container
+        image: aibutler/kmaas:dev
+        imagePullPolicy: IfNotPresent
+        command: ["uvicorn", "model_services.host_proxy:app", "--host", "0.0.0.0", "--port", "8080"]
+        ports:
+          - containerPort: 8080
+            protocol: TCP
+        env:
+          - name: HOST_MODEL_URL
+            value: http://host.docker.internal:8000
+          - name: HOST_MODEL_API_KEY
+            valueFrom:
+              secretKeyRef:
+                name: model-host-credentials
+                key: HOST_MODEL_API_KEY
+          - name: MAX_BODY_BYTES
+            value: "8388608"
+          - name: MAX_CONCURRENCY
+            value: "2"
+        readinessProbe:
+          httpGet:
+            path: /readyz
+            port: 8080
+          initialDelaySeconds: 3
+          periodSeconds: 5
+          failureThreshold: 2
+        livenessProbe:
+          httpGet:
+            path: /healthz
+            port: 8080
+        resources:
+          requests: { cpu: 100m, memory: 128Mi }
+          limits: { cpu: 500m, memory: 384Mi }

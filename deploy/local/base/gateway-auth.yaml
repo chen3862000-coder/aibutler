@@ -1,0 +1,128 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: gateway-auth
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: gateway-auth
+  namespace: aibutler-system
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: ["kube-root-ca.crt"]
+    verbs: ["get", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: gateway-auth
+  namespace: aibutler-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: gateway-auth
+subjects:
+  - kind: ServiceAccount
+    name: gateway-auth
+    namespace: aibutler-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: gateway-auth
+rules:
+  - apiGroups: ["kmaas.aibutler.dev"]
+    resources: ["tenants"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["kmaas.aibutler.dev"]
+    resources: ["maasgateways", "modelaccesspolicies", "tenantquotas"]
+    verbs: ["list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: gateway-auth
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: gateway-auth
+subjects:
+  - kind: ServiceAccount
+    name: gateway-auth
+    namespace: aibutler-system
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: gateway-auth
+spec:
+  selector:
+    app: gateway-auth
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gateway-auth
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: gateway-auth
+  template:
+    metadata:
+      labels:
+        app: gateway-auth
+    spec:
+      serviceAccountName: gateway-auth
+      containers:
+        - name: authz
+          image: aibutler/kmaas:dev
+          imagePullPolicy: IfNotPresent
+          command: ["uvicorn", "kmaas.gateway_auth:app", "--host", "0.0.0.0", "--port", "8080"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            runAsNonRoot: true
+            runAsUser: 10001
+            capabilities: { drop: ["ALL"] }
+            seccompProfile: { type: RuntimeDefault }
+          ports:
+            - containerPort: 8080
+          env:
+            - name: AIBUTLER_CLIENT_TOKENS
+              valueFrom:
+                secretKeyRef:
+                  name: aibutler-secrets
+                  key: AIBUTLER_CLIENT_TOKENS
+            - name: LITELLM_MASTER_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: aibutler-secrets
+                  key: LITELLM_MASTER_KEY
+            - name: TENANT_POLICY_CACHE_ENABLED
+              value: "true"
+            - name: TENANT_PRINCIPAL_ALLOWLIST_ENABLED
+              value: "true"
+            - name: USAGE_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: aibutler-secrets
+                  key: DATABASE_URL
+            - name: QUOTA_REDIS_URL
+              value: redis://redis.aibutler-system.svc.cluster.local:6379/0
+            - name: OIDC_ISSUER
+              value: http://kmaas.aibutler-system.svc.cluster.local:8080
+            - name: OIDC_AUDIENCE
+              value: aibutler
+            - name: OIDC_JWKS_URL
+              value: http://kmaas.aibutler-system.svc.cluster.local:8080/dev/oidc/jwks
+          readinessProbe:
+            httpGet: { path: /healthz, port: 8080 }
+          resources:
+            requests: { cpu: 50m, memory: 64Mi }
+            limits: { cpu: 250m, memory: 192Mi }

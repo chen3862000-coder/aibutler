@@ -1,0 +1,63 @@
+apiVersion: kmaas.aibutler.dev/v1alpha1
+kind: ModelCatalog
+metadata:
+  name: research-examples
+models:
+  - name: chat-local
+    version: qwen2.5-0.5b-instruct-4bit
+    kind: llm
+    protocol: openai-v1
+    endpoint: http://llm-host-proxy-predictor.aibutler-models.svc.cluster.local/v1
+    modalities: [text]
+    streaming: true
+    inputSchema: { type: object, required: [model, messages] }
+    outputSchema: { type: object, required: [choices] }
+    limits: { maxInputBytes: 1048576, maxTokens: 8192, maxConcurrency: 2 }
+    usage: { unit: tokens, source: model-reported }
+    dataPolicy: { dataClass: internal, externalProviderAllowed: false, rawPayloadLogging: false }
+  - name: embedding-minilm
+    version: 1110a243fdf4706b3f48f1d95db1a4f5529b4d41
+    kind: embedding
+    protocol: openai-v1
+    endpoint: http://embedding-minilm-predictor.aibutler-models.svc.cluster.local/v1
+    modalities: [text]
+    streaming: false
+    inputSchema: { type: object, required: [input] }
+    outputSchema: { type: object, required: [data] }
+    embedding: { dimensions: 384, normalized: true }
+    usage: { unit: tokens, source: model-reported }
+    dataPolicy: { dataClass: internal, externalProviderAllowed: false, rawPayloadLogging: false }
+  - name: embedding-default
+    version: deterministic-fixture
+    kind: embedding
+    protocol: openai-v1
+    endpoint: http://embedding-demo.aibutler-models.svc.cluster.local/v1
+    modalities: [text]
+    streaming: false
+    inputSchema: { type: object, required: [input] }
+    outputSchema: { type: object, required: [data] }
+    embedding: { dimensions: 384, normalized: true }
+    usage: { unit: tokens, source: platform-estimated }
+    dataPolicy: { dataClass: internal, externalProviderAllowed: false, rawPayloadLogging: false }
+  - name: vision-standard
+    version: runtime-dependent
+    kind: multimodal
+    protocol: openai-v1
+    endpoint: http://multimodal-demo.aibutler-models.svc.cluster.local/v1
+    modalities: [text, image]
+    streaming: false
+    inputSchema: { type: object, required: [model, messages] }
+    outputSchema: { type: object, required: [choices] }
+    usage: { unit: tokens, source: model-reported }
+    dataPolicy: { dataClass: internal, externalProviderAllowed: false, rawPayloadLogging: false }
+  - name: mobilenet-classifier
+    version: mobilenet-v2-onnx
+    kind: classification
+    protocol: http-json-v1
+    endpoint: http://mobilenet-demo-predictor.aibutler-models.svc.cluster.local/v1/predict
+    modalities: [image]
+    streaming: false
+    inputSchema: { type: object, required: [image_base64] }
+    outputSchema: { type: object, required: [class_id, score] }
+    usage: { unit: requests, source: model-reported }
+    dataPolicy: { dataClass: internal, externalProviderAllowed: false, rawPayloadLogging: false }

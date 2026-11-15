@@ -1,0 +1,18 @@
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: model-services-ingress
+  namespace: aibutler-models
+spec:
+  podSelector: {}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: aibutler-system
+          podSelector:
+            matchExpressions:
+              - key: app
+                operator: In
+                values: [litellm, envoy]

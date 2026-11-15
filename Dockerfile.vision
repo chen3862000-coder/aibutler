@@ -1,0 +1,4 @@
+FROM aibutler/kmaas:dev
+USER root
+RUN uv sync --frozen --no-dev --extra vision
+USER 10001:10001

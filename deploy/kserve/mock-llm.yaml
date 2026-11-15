@@ -1,0 +1,22 @@
+apiVersion: serving.kserve.io/v1beta1
+kind: InferenceService
+metadata:
+  name: mock-llm
+  namespace: aibutler-models
+  annotations:
+    serving.kserve.io/deploymentMode: Standard
+spec:
+  predictor:
+    minReplicas: 1
+    maxReplicas: 1
+    containers:
+      - name: kserve-container
+        image: aibutler/kmaas:dev
+        imagePullPolicy: IfNotPresent
+        command: ["uvicorn", "model_services.demo_api:app", "--host", "0.0.0.0", "--port", "8080"]
+        ports:
+          - containerPort: 8080
+            protocol: TCP
+        resources:
+          requests: { cpu: 100m, memory: 128Mi }
+          limits: { cpu: 500m, memory: 384Mi }

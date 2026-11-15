@@ -1,0 +1,226 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: kmaas-api
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: kmaas-operator
+---
+# The HTTP-facing API only needs CR access for the endpoints it serves.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: kmaas-api
+rules:
+  - apiGroups: ["kmaas.aibutler.dev"]
+    resources: ["tenants"]
+    verbs: ["get", "list", "create", "update", "patch", "delete"]
+  - apiGroups: ["kmaas.aibutler.dev"]
+    resources: ["modelservices"]
+    verbs: ["get", "list", "create", "update", "patch", "delete"]
+  - apiGroups: ["kmaas.aibutler.dev"]
+    resources: ["maasgateways"]
+    verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: kmaas-api
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: kmaas-api
+subjects:
+  - kind: ServiceAccount
+    name: kmaas-api
+    namespace: aibutler-system
+---
+# The operator owns reconciliation and the shared gateway configuration.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: kmaas-operator
+rules:
+  - apiGroups: ["apiextensions.k8s.io"]
+    resources: ["customresourcedefinitions"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["kmaas.aibutler.dev"]
+    resources:
+      ["tenants", "modelservices", "maasgateways", "modelaccesspolicies", "tenantquotas"]
+    # Kopf persists reconciliation progress as annotations on the watched object,
+    # so it needs update/patch on the main resource in addition to /status.
+    verbs: ["get", "list", "watch", "update", "patch"]
+  - apiGroups: ["kmaas.aibutler.dev"]
+    resources:
+      [
+        "tenants/status",
+        "modelservices/status",
+        "maasgateways/status",
+        "modelaccesspolicies/status",
+        "tenantquotas/status",
+      ]
+    verbs: ["get", "update", "patch"]
+  - apiGroups: ["serving.kserve.io"]
+    resources: ["inferenceservices"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: [""]
+    resources: ["namespaces"]
+    verbs: ["get", "create", "patch", "delete"]
+  - apiGroups: [""]
+    resources: ["resourcequotas"]
+    verbs: ["get", "create", "update", "patch"]
+  - apiGroups: [""]
+    resources: ["pods", "services"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["get", "create", "update", "patch"]
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: ["aibutler-secrets"]
+    verbs: ["get"]
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    verbs: ["get", "patch", "update"]
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["networkpolicies"]
+    verbs: ["get", "create", "update", "patch", "delete"]
+  - apiGroups: ["rbac.authorization.k8s.io"]
+    resources: ["roles", "rolebindings"]
+    verbs: ["get", "create", "update", "patch", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: kmaas-operator
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: kmaas-operator
+subjects:
+  - kind: ServiceAccount
+    name: kmaas-operator
+    namespace: aibutler-system
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: kmaas
+spec:
+  selector:
+    app: kmaas-api
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kmaas-api
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: kmaas-api
+  template:
+    metadata:
+      labels:
+        app: kmaas-api
+    spec:
+      serviceAccountName: kmaas-api
+      containers:
+        - name: api
+          image: aibutler/kmaas:dev
+          imagePullPolicy: IfNotPresent
+          command: ["uvicorn", "kmaas.api:app", "--host", "0.0.0.0", "--port", "8080"]
+          ports:
+            - containerPort: 8080
+          securityContext:
+            allowPrivilegeEscalation: false
+            runAsNonRoot: true
+            runAsUser: 10001
+            capabilities: { drop: ["ALL"] }
+            seccompProfile: { type: RuntimeDefault }
+          env:
+            - name: KMAAS_STORE
+              value: kubernetes
+            - name: KMAAS_ADMIN_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: aibutler-secrets
+                  key: KMAAS_ADMIN_TOKEN
+            - name: USAGE_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: aibutler-secrets
+                  key: DATABASE_URL
+            - name: BILLING_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: aibutler-secrets
+                  key: DATABASE_URL
+            - name: SPEND_REDIS_URL
+              value: redis://redis.aibutler-system.svc.cluster.local:6379/0
+            - name: KMAAS_INTERNAL_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: aibutler-secrets
+                  key: KMAAS_INTERNAL_TOKEN
+            - name: OIDC_ISSUER
+              value: http://kmaas.aibutler-system.svc.cluster.local:8080
+            - name: OIDC_AUDIENCE
+              value: aibutler
+            - name: OIDC_JWKS_URL
+              value: http://kmaas.aibutler-system.svc.cluster.local:8080/dev/oidc/jwks
+            - name: KMAAS_DEV_OIDC_ENABLED
+              value: "true"
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 8080
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+          resources:
+            requests: { cpu: 100m, memory: 128Mi }
+            limits: { cpu: 500m, memory: 384Mi }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kmaas-operator
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: kmaas-operator
+  template:
+    metadata:
+      labels:
+        app: kmaas-operator
+    spec:
+      serviceAccountName: kmaas-operator
+      containers:
+        - name: operator
+          image: aibutler/kmaas:dev
+          imagePullPolicy: IfNotPresent
+          command: ["kopf", "run", "--standalone", "-m", "kmaas.operator"]
+          ports:
+            - name: metrics
+              containerPort: 9100
+          env:
+            - name: KOPF_IDENTITY
+              value: aibutler-kmaas-operator
+          securityContext:
+            allowPrivilegeEscalation: false
+            runAsNonRoot: true
+            runAsUser: 10001
+            capabilities: { drop: ["ALL"] }
+            seccompProfile: { type: RuntimeDefault }
+          resources:
+            requests: { cpu: 100m, memory: 128Mi }
+            limits: { cpu: 500m, memory: 384Mi }

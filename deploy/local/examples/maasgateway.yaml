@@ -1,0 +1,59 @@
+apiVersion: kmaas.aibutler.dev/v1alpha1
+kind: MaaSGateway
+metadata:
+  name: shared
+  namespace: aibutler-system
+spec:
+  profile: shared
+  envoyImage: envoyproxy/envoy:v1.36.7
+  litellmImage: ghcr.io/berriai/litellm:v1.72.6-stable
+  models:
+    - name: chat-local
+      kind: llm
+      protocol: openai-v1
+      enabled: true
+      serviceRef: aibutler-models/llm-host-proxy
+      providerModel: qwen2.5-0.5b-instruct-4bit
+      streaming: true
+    - name: chat-kserve-demo
+      kind: llm
+      protocol: openai-v1
+      serviceRef: aibutler-models/mock-llm
+      providerModel: kserve-mock
+      streaming: true
+    - name: embedding-default
+      kind: embedding
+      protocol: openai-v1
+      serviceRef: aibutler-models/embedding-demo
+      providerModel: embedding-model
+    - name: embedding-minilm
+      kind: embedding
+      protocol: openai-v1
+      serviceRef: aibutler-models/embedding-minilm
+      providerModel: sentence-transformers/all-MiniLM-L6-v2
+    - name: vision-standard
+      kind: multimodal
+      protocol: openai-v1
+      serviceRef: aibutler-models/multimodal-demo
+      providerModel: multimodal-demo
+    - name: mobilenet-classifier
+      kind: custom
+      protocol: http-json-v1
+      serviceRef: aibutler-models/mobilenet-demo
+      customPath: /v1/predict
+    - name: chat-marketing
+      kind: llm
+      protocol: openai-v1
+      serviceRef: tenant-marketing/chat-local
+      providerModel: local-model
+    - name: deepseek-chat
+      kind: llm
+      protocol: openai-v1
+      providerRef: deepseek
+      providerModel: deepseek-chat
+      streaming: true
+  externalProviders:
+    - name: deepseek
+      providerModel: deepseek-chat
+      apiBase: https://api.deepseek.com/v1
+      apiKeySecretRef: { name: aibutler-secrets, key: DEEPSEEK_API_KEY }
