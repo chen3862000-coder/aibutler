@@ -100,6 +100,20 @@ curl -s -H "Authorization: Bearer $TOKEN" -H 'content-type: application/json' \
 
 Expected: discovery lists only published, granted models; `chat-marketing` returns a completion routed to the tenant's own InferenceService.
 
+### Quick chat-local check
+
+```sh
+TOKEN="$AIBUTLER_CLIENT_TOKEN"
+curl -sS -o /tmp/chat-local.json -w 'status=%{http_code} bytes=%{size_download}\n' \
+  http://127.0.0.1:8080/v1/chat/completions \
+  -H "Authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+  -d '{"model":"chat-local","messages":[{"role":"user","content":"hi"}],"max_tokens":16}'
+cat /tmp/chat-local.json
+```
+
+Expect `200` and `model: qwen2.5-0.5b-instruct-4bit`. If the body is empty, the
+port-forward or the host runtime is down — see `docs/RUNBOOK.md#empty-response`.
+
 ## 7. Negative checks
 
 ```sh

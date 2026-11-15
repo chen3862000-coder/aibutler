@@ -74,6 +74,62 @@ KMaaS reconciles the `shared` MaaSGateway catalog with enabled Tenant model gran
 
 The baseline container does not install ONNX Runtime. The MobileNet adapter returns HTTP 503 until ONNX Runtime is installed and a compatible model is mounted at `/models/mobilenet-v2.onnx`. For actual MobileNet inference, build `docker build -f Dockerfile.vision -t aibutler/kmaas-vision:dev .`, provide that model through a tenant-scoped volume or artifact workflow, and update the MobileNet InferenceService image/mount. The multimodal endpoint is only a contract fixture and does not run Gemma or another vision model. `embedding-default` is also still a deterministic fixture; use `embedding-minilm` for real semantic embeddings.
 
+## Local credentials
+
+`scripts/bootstrap-local.sh` generates these with `openssl rand -hex 32` and writes
+them to the git-ignored `deploy/local/.env` (mode 600), then syncs them into
+Kubernetes Secrets.
+
+| Variable | Purpose | Consumed by |
+| --- | --- | --- |
+| `AIBUTLER_CLIENT_TOKEN` | Client credential apps send as `Authorization: Bearer ...` to Envoy | It is the key of the `AIBUTLER_CLIENT_TOKENS` map in Secret `aibutler-secrets` |
+| `AIBUTLER_OMLX_API_KEY` | Protects the host LLM runtime | `vllm serve --api-key`; the KServe host proxy reads it as `HOST_MODEL_API_KEY` from `model-host-credentials` |
+| `KMAAS_ADMIN_TOKEN` | Platform-admin credential | KMaaS management API (`/v1/tenants`, `/v1/pricing`, dev OIDC) |
+| `LITELLM_MASTER_KEY` | Internal gateway→LiteLLM key | Injected by gateway-auth; never used by clients |
+
+Read them locally:
+
+```sh
+set -a; . deploy/local/.env; set +a
+printf 'client token: %s\n' "$AIBUTLER_CLIENT_TOKEN"
+printf 'omlx key:     %s\n' "$AIBUTLER_OMLX_API_KEY"
+```
+
+Read them from the cluster:
+
+```sh
+kubectl -n aibutler-system get secret aibutler-secrets \
+  -o jsonpath='{.data.AIBUTLER_CLIENT_TOKENS}' | base64 -d \
+  | python3 -c 'import json,sys; print(list(json.load(sys.stdin))[0])'
+kubectl -n aibutler-system get secret aibutler-secrets \
+  -o jsonpath='{.data.AIBUTLER_OMLX_API_KEY}' | base64 -d; echo
+```
+
+Never commit `deploy/local/.env`. Re-running the bootstrap with
+`AIBUTLER_REGENERATE_LOCAL_CREDENTIALS=true` rotates every credential; restart
+`gateway-auth`, `litellm`, `kmaas-api`, and the host runtime afterwards.
+
+### Quick chat-local check
+
+```sh
+TOKEN="$AIBUTLER_CLIENT_TOKEN"
+curl -sS -o /tmp/out.json -w 'status=%{http_code} bytes=%{size_download}\n' \
+  http://127.0.0.1:8080/v1/chat/completions \
+  -H "Authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+  -d '{"model":"chat-local","messages":[{"role":"user","content":"hi"}],"max_tokens":16}'
+cat /tmp/out.json
+```
+
+An empty response with `curl -s` usually means the request never reached Envoy:
+
+| Symptom | Cause | Fix |
+| --- | --- | --- |
+| `curl: (7)` or empty body | no `kubectl port-forward svc/envoy 8080:8080` | start the forward in its own terminal |
+| `token length: 0` | `.env` not sourced, or missing `AIBUTLER_CLIENT_TOKEN` | derive it from `AIBUTLER_CLIENT_TOKENS` |
+| `403` | token not in the Secret, or model not granted | restart `gateway-auth`; check `modelGrants` |
+| `429` | quota/budget breaker | wait for the minute window or inspect `TenantQuota` |
+| `503` | host runtime or KServe proxy down | check `lsof -iTCP:8000` and the proxy Pod |
+
 ## Identity, quotas, and metering
 
 A dev-only OIDC issuer is enabled locally (`KMAAS_DEV_OIDC_ENABLED=true`). It exposes discovery, JWKS, and a token endpoint; tokens carry `aibutler_tenant` and `aibutler_roles`:

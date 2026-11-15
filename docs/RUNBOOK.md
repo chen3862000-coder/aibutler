@@ -17,6 +17,24 @@ kubectl logs -n aibutler-system deployment/litellm --tail=50
 
 Check the model backend too: `kubectl get inferenceservices -A` and the tenant predictor pods.
 
+## Empty or refused inference response {#empty-response}
+
+Symptom: `curl -s` prints nothing, or `curl: (7) Failed to connect`.
+
+```sh
+lsof -nP -iTCP:8080 -sTCP:LISTEN      # is the Envoy port-forward alive?
+set -a; . deploy/local/.env; set +a
+echo "${#AIBUTLER_CLIENT_TOKEN}"      # 64 expected; 0 means env not loaded
+lsof -nP -iTCP:8000 -sTCP:LISTEN      # host runtime (vLLM-Metal / OMLX)
+kubectl get pods -n aibutler-models -l serving.kserve.io/inferenceservice=llm-host-proxy
+kubectl get maasgateway shared -n aibutler-system \
+  -o jsonpath='{.status.activeRevision} {.status.conditions[0].status}{"\n"}'
+```
+
+Re-run the call without `-s` (`-sS`) and with `-w '%{http_code} %{size_download}'`
+to distinguish "nothing listening" from an empty upstream response. A live
+`chat-local` call returns `200` with `model: qwen2.5-0.5b-instruct-4bit`.
+
 ## Auth failures {#auth-failures}
 
 Symptom: `AuthzDecisionErrors` — gateway-auth returning 5xx decisions.
