@@ -2,7 +2,7 @@
 
 ## Purpose
 
-This plan describes the staged target. M0-M7 now have a research implementation in this repository (M6 and M7 are partial); see [`docs/IMPLEMENTATION_STATUS.md`](docs/IMPLEMENTATION_STATUS.md) for what has actually been verified. The order validates the inference path first, establishes KServe as the backend for self-hosted LLMs, then adds tenant lifecycle, authorization, metering, and cloud portability.
+This plan describes the staged target. M0-M7 now have a research implementation in this repository (M6 and M7 are partial); see [`IMPLEMENTATION_STATUS.md`](IMPLEMENTATION_STATUS.md) for what has actually been verified. The order validates the inference path first, establishes KServe as the backend for self-hosted LLMs, then adds tenant lifecycle, authorization, metering, and cloud portability.
 
 ## Guiding Constraints
 
@@ -346,7 +346,7 @@ A milestone is complete when:
 - Configuration and versions are stored in the repository; secrets are not.
 - Failure and authorization behavior are documented, not only the success path.
 - Metrics and logs are tenant-safe and avoid raw payloads by default.
-- `ARCHITECTURE.md` and `AGENTS.md` reflect implemented behavior rather than aspirations.
+- `docs/ARCHITECTURE.md` and `AGENTS.md` reflect implemented behavior rather than aspirations.
 - Changes preserve the rule that self-hosted LLM traffic goes through KServe and that KMaaS stays off the inference hot path.
 
 ## Suggested Initial Release Boundary

@@ -8,6 +8,7 @@ from kmaas.operator import (
     build_envoy_routes,
     build_gateway_bundle,
     build_gateway_configs,
+    delete_gateway_configmaps,
     delete_tenant_namespace,
     desired_tenant_resources,
     gateway_revision_is_active,
@@ -17,6 +18,7 @@ from kmaas.operator import (
     reconcile_model_service,
     reconcile_tenant,
     resolve_gateway_services,
+    restore_gateway_deployment,
     wait_for_gateway_rollout,
 )
 
@@ -65,6 +67,53 @@ def test_delete_missing_namespace_is_idempotent():
     core = Mock()
     core.delete_namespace.side_effect = ApiException(status=404)
     assert delete_tenant_namespace("missing", core) is False
+
+
+def test_delete_gateway_configmaps_only_removes_managed_revisions():
+    core = Mock()
+    authored = Mock()
+    authored.metadata.name = "envoy-config-abc123"
+    authored.metadata.labels = {"aibutler.dev/gateway": "shared"}
+    litellm = Mock()
+    litellm.metadata.name = "litellm-config-abc123"
+    litellm.metadata.labels = {"aibutler.dev/gateway": "shared"}
+    another_gateway = Mock()
+    another_gateway.metadata.name = "envoy-config-other"
+    another_gateway.metadata.labels = {"aibutler.dev/gateway": "other"}
+    bootstrap = Mock()
+    bootstrap.metadata.name = "envoy-config"
+    bootstrap.metadata.labels = {}
+    core.list_namespaced_config_map.return_value = Mock(
+        items=[authored, litellm, another_gateway, bootstrap]
+    )
+
+    deleted = delete_gateway_configmaps(core, "aibutler-system", "shared")
+
+    assert deleted == ["envoy-config-abc123", "litellm-config-abc123"]
+    assert [call.args[0] for call in core.delete_namespaced_config_map.call_args_list] == deleted
+
+
+def test_restore_gateway_deployment_uses_bootstrap_config():
+    apps = Mock()
+    deployment = Mock()
+    deployment.spec.template.metadata.annotations = {"aibutler.dev/config-revision": "abc123"}
+    container = Mock()
+    container.volume_mounts = []
+    provider_env = Mock()
+    provider_env.name = "AIBUTLER_PROVIDER_OPENAI_KEY"
+    regular_env = Mock()
+    regular_env.name = "HOME"
+    container.env = [provider_env, regular_env]
+    deployment.spec.template.spec.containers = [container]
+    deployment.spec.template.spec.volumes = []
+    apps.read_namespaced_deployment.return_value = deployment
+
+    assert restore_gateway_deployment(apps, "litellm", "aibutler-system") is True
+
+    replaced = apps.replace_namespaced_deployment.call_args.args[2]
+    assert replaced.spec.template.metadata.annotations is None
+    assert replaced.spec.template.spec.containers[0].env == [regular_env]
+    assert replaced.spec.template.spec.volumes[-1].config_map.name == "litellm-config"
 
 
 def test_reconcile_propagates_non_not_found_errors():
@@ -187,6 +236,40 @@ def test_gateway_config_includes_only_tenant_granted_published_models():
     config = yaml.safe_load(litellm_text)
     assert [entry["model_name"] for entry in config["model_list"]] == ["chat-alpha"]
     assert revision
+
+
+def test_terminating_tenant_is_not_published():
+    gateway = {
+        "metadata": {"name": "shared", "namespace": "aibutler-system"},
+        "spec": {
+            "models": [
+                {
+                    "name": "chat-alpha",
+                    "kind": "llm",
+                    "protocol": "openai-v1",
+                    "serviceRef": "models/mock-chat",
+                    "providerModel": "mock-chat",
+                }
+            ]
+        },
+    }
+    tenants = [
+        {
+            "metadata": {"name": "tenant-a", "deletionTimestamp": "2026-01-01T00:00:00Z"},
+            "spec": {
+                "enabled": True,
+                "modelGrants": [
+                    {"name": "chat-alpha", "modelServiceRef": "models/mock-chat", "enabled": True}
+                ],
+            },
+        }
+    ]
+    _, litellm_text, _ = build_gateway_configs(
+        gateway,
+        tenants,
+        {"chat-alpha": "http://mock-chat.models.svc.cluster.local/v1"},
+    )
+    assert yaml.safe_load(litellm_text)["model_list"] == []
 
 
 def test_gateway_rejects_grant_that_does_not_match_published_model_service():
@@ -382,6 +465,27 @@ def test_gateway_resolver_skips_disabled_catalog_model_and_unready_service():
     }
     assert resolve_gateway_services(gateway, custom_api) == {}
     custom_api.get_namespaced_custom_object.assert_called_once()
+
+
+def test_gateway_resolver_skips_terminating_inferenceservice():
+    gateway = {
+        "spec": {
+            "models": [
+                {
+                    "name": "chat-local",
+                    "enabled": True,
+                    "protocol": "openai-v1",
+                    "serviceRef": "models/local",
+                }
+            ]
+        }
+    }
+    custom_api = Mock()
+    custom_api.get_namespaced_custom_object.return_value = {
+        "metadata": {"deletionTimestamp": "2026-01-01T00:00:00Z"},
+        "status": {"conditions": [{"type": "Ready", "status": "True"}]},
+    }
+    assert resolve_gateway_services(gateway, custom_api) == {}
 
 
 def test_model_service_creates_role_only_for_authorized_members():

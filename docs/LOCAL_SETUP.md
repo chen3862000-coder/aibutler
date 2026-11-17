@@ -176,7 +176,7 @@ Then call `model: deepseek-chat` through Envoy. Traffic leaves the cluster only 
 
 ## KServe
 
-KServe is a separate cluster-wide installation. Review `deploy/kserve/README.md` and verify the target version/dependencies before applying. Confirm Docker Desktop Pod-to-Mac networking before enabling the host proxy. `/Volumes/ORICO/Models` is not mounted into Pods by this setup.
+KServe is a separate cluster-wide installation. Review [`KSERVE.md`](KSERVE.md) and verify the target version/dependencies before applying. Confirm Docker Desktop Pod-to-Mac networking before enabling the host proxy. `/Volumes/ORICO/Models` is not mounted into Pods by this setup.
 
 After installing KServe, apply the in-cluster examples with `kubectl apply -f deploy/kserve/model-examples.yaml -f deploy/kserve/mock-llm.yaml`. Once the Mac runtime is listening and Pod-to-host connectivity has been verified, apply `kubectl apply -f deploy/kserve/host-proxy.yaml`.
 

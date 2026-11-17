@@ -24,6 +24,14 @@ GATEWAY_PUBLISH = Counter(
     "aibutler_gateway_publish_total", "MaaSGateway publication attempts", ["result"]
 )
 
+MANAGED_BY_LABEL = "app.kubernetes.io/managed-by"
+GATEWAY_LABEL = "aibutler.dev/gateway"
+CONFIG_REVISION_ANNOTATION = "aibutler.dev/config-revision"
+BOOTSTRAP_GATEWAY_CONFIGS = {
+    "envoy": ("envoy-config", "/etc/envoy", "envoy.yaml"),
+    "litellm": ("litellm-config", "/etc/litellm", "config.yaml"),
+}
+
 
 def load_kube_config() -> None:
     if os.getenv("KUBERNETES_SERVICE_HOST"):
@@ -33,9 +41,12 @@ def load_kube_config() -> None:
 
 
 def namespace_for_tenant(name: str) -> str:
-    """Return the deterministic namespace that hosts a tenant's workloads.
-    """
+    """Return the deterministic namespace that hosts a tenant's workloads."""
     return f"tenant-{name}"
+
+
+def is_terminating(resource: dict[str, Any]) -> bool:
+    return bool(resource.get("metadata", {}).get("deletionTimestamp"))
 
 
 def desired_tenant_resources(name: str, spec: dict[str, Any]) -> dict[str, dict[str, Any]]:
@@ -447,6 +458,8 @@ def reconcile_all_gateways(custom_api: client.CustomObjectsApi) -> list[dict[str
     ).get("items", [])
     results = []
     for gateway in gateway_list.get("items", []):
+        if is_terminating(gateway):
+            continue
         spec = gateway.get("spec", {})
         namespace = gateway["metadata"].get("namespace", "aibutler-system")
         try:
@@ -513,6 +526,8 @@ def reconcile_all_gateways(custom_api: client.CustomObjectsApi) -> list[dict[str
             "reason": "GatewayConfigActive",
         }
         for tenant in tenants:
+            if is_terminating(tenant):
+                continue
             custom_api.patch_cluster_custom_object_status(
                 "kmaas.aibutler.dev",
                 "v1alpha1",
@@ -557,6 +572,8 @@ def resolve_gateway_services(
             if exc.status == 404:
                 continue
             raise
+        if is_terminating(isvc):
+            continue
         ready = any(
             condition.get("type") == "Ready" and condition.get("status") == "True"
             for condition in isvc.get("status", {}).get("conditions", [])
@@ -672,7 +689,7 @@ def validate_provider_secrets(
     granted_models = {
         grant["name"]
         for tenant in tenants
-        if tenant.get("spec", {}).get("enabled", True)
+        if not is_terminating(tenant) and tenant.get("spec", {}).get("enabled", True)
         for grant in tenant.get("spec", {}).get("modelGrants", [])
         if grant.get("enabled", True)
     }
@@ -723,6 +740,8 @@ def build_gateway_configs(
     providers = providers or {}
     enabled_models: dict[str, dict[str, Any]] = {}
     for tenant in tenants:
+        if is_terminating(tenant):
+            continue
         tenant_spec = tenant.get("spec", {})
         if not tenant_spec.get("enabled", True):
             continue
@@ -973,22 +992,22 @@ def build_envoy_config(
         },
     }
     client_auth_mux = {
-    "name": "envoy.filters.http.lua",
-    "typed_config": {
-        "@type": "type.googleapis.com/envoy.extensions.filters.http.lua.v3.Lua",
-        "default_source_code": {
-            "inline_string": (
-                "function envoy_on_request(handle)\n"
-                "  local auth = handle:headers():get('authorization')\n"
-                "  if auth then\n"
-                "    handle:headers():add('x-aibutler-client-auth', auth)\n"
-                "    handle:headers():remove('authorization')\n"
-                "  end\n"
-                "end\n"
-            )
+        "name": "envoy.filters.http.lua",
+        "typed_config": {
+            "@type": "type.googleapis.com/envoy.extensions.filters.http.lua.v3.Lua",
+            "default_source_code": {
+                "inline_string": (
+                    "function envoy_on_request(handle)\n"
+                    "  local auth = handle:headers():get('authorization')\n"
+                    "  if auth then\n"
+                    "    handle:headers():add('x-aibutler-client-auth', auth)\n"
+                    "    handle:headers():remove('authorization')\n"
+                    "  end\n"
+                    "end\n"
+                )
+            },
         },
-    },
-}
+    }
     router = {
         "name": "envoy.filters.http.router",
         "typed_config": {
@@ -1182,6 +1201,10 @@ def publish_gateway_config(
         },
     }
     previous_configmaps: dict[str, dict[str, Any] | None] = {}
+    gateway_name = (gateway or {}).get("metadata", {}).get("name")
+    labels = {MANAGED_BY_LABEL: "kmaas"}
+    if gateway_name:
+        labels[GATEWAY_LABEL] = gateway_name
     for name, data in configmaps.items():
         body = {
             "apiVersion": "v1",
@@ -1189,8 +1212,8 @@ def publish_gateway_config(
             "metadata": {
                 "name": name,
                 "namespace": namespace,
-                "labels": {"app.kubernetes.io/managed-by": "kmaas"},
-                "annotations": {"aibutler.dev/config-revision": revision},
+                "labels": labels,
+                "annotations": {CONFIG_REVISION_ANNOTATION: revision},
             },
             "data": data,
         }
@@ -1255,9 +1278,7 @@ def publish_gateway_config(
                     items=(
                         [
                             client.V1KeyToPath(key="config.yaml", path="config.yaml"),
-                            client.V1KeyToPath(
-                                key="aibutler_usage.py", path="aibutler_usage.py"
-                            ),
+                            client.V1KeyToPath(key="aibutler_usage.py", path="aibutler_usage.py"),
                         ]
                         if deployment_name == "litellm"
                         else [client.V1KeyToPath(key=filename, path=filename)]
@@ -1284,7 +1305,7 @@ def publish_gateway_config(
                 )
             container.env = base_env
         annotations = deployment.spec.template.metadata.annotations or {}
-        annotations["aibutler.dev/config-revision"] = revision
+        annotations[CONFIG_REVISION_ANNOTATION] = revision
         deployment.spec.template.metadata.annotations = annotations
         desired_deployments[deployment_name] = deployment
 
@@ -1318,6 +1339,85 @@ def publish_gateway_config(
         raise
 
 
+def restore_gateway_deployment(
+    apps: client.AppsV1Api, deployment_name: str, namespace: str
+) -> bool:
+    config_name, mount_path, _ = BOOTSTRAP_GATEWAY_CONFIGS[deployment_name]
+    try:
+        deployment = apps.read_namespaced_deployment(deployment_name, namespace)
+    except ApiException as exc:
+        if exc.status == 404:
+            return False
+        raise
+    container = deployment.spec.template.spec.containers[0]
+    container.volume_mounts = [
+        mount for mount in (container.volume_mounts or []) if mount.name != "config"
+    ] + [client.V1VolumeMount(name="config", mount_path=mount_path)]
+    volumes = deployment.spec.template.spec.volumes or []
+    deployment.spec.template.spec.volumes = [
+        volume for volume in volumes if volume.name != "config"
+    ] + [
+        client.V1Volume(
+            name="config",
+            config_map=client.V1ConfigMapVolumeSource(name=config_name),
+        )
+    ]
+    if deployment_name == "litellm":
+        container.env = [
+            item for item in (container.env or []) if not item.name.startswith("AIBUTLER_PROVIDER_")
+        ]
+    annotations = dict(deployment.spec.template.metadata.annotations or {})
+    annotations.pop(CONFIG_REVISION_ANNOTATION, None)
+    deployment.spec.template.metadata.annotations = annotations or None
+    apps.replace_namespaced_deployment(deployment_name, namespace, deployment)
+    return True
+
+
+def delete_gateway_configmaps(
+    core: client.CoreV1Api, namespace: str, gateway_name: str
+) -> list[str]:
+    try:
+        configmaps = core.list_namespaced_config_map(
+            namespace, label_selector=f"{MANAGED_BY_LABEL}=kmaas"
+        )
+    except ApiException as exc:
+        if exc.status == 404:
+            return []
+        raise
+    deleted = []
+    for configmap in configmaps.items or []:
+        name = configmap.metadata.name
+        if not name.startswith(("envoy-config-", "litellm-config-")):
+            continue
+        labels = configmap.metadata.labels or {}
+        owner = labels.get(GATEWAY_LABEL)
+        if owner is not None and owner != gateway_name:
+            continue
+        try:
+            core.delete_namespaced_config_map(name, namespace)
+        except ApiException as exc:
+            if exc.status != 404:
+                raise
+            continue
+        deleted.append(name)
+    return deleted
+
+
+def cleanup_gateway_resources(
+    namespace: str,
+    gateway_name: str,
+    core: client.CoreV1Api,
+    apps: client.AppsV1Api,
+) -> dict[str, Any]:
+    restored = [
+        name
+        for name in BOOTSTRAP_GATEWAY_CONFIGS
+        if restore_gateway_deployment(apps, name, namespace)
+    ]
+    deleted = delete_gateway_configmaps(core, namespace, gateway_name)
+    return {"restoredDeployments": restored, "deletedConfigMaps": deleted}
+
+
 def wait_for_gateway_rollout(
     apps: client.AppsV1Api, namespace: str, revision: str, timeout_seconds: int
 ) -> None:
@@ -1335,7 +1435,7 @@ def wait_for_gateway_rollout(
             desired = deployment.spec.replicas or 1
             status = deployment.status
             if (
-                annotations.get("aibutler.dev/config-revision") != revision
+                annotations.get(CONFIG_REVISION_ANNOTATION) != revision
                 or (status.updated_replicas or 0) < desired
                 or (status.available_replicas or 0) < desired
             ):
@@ -1359,7 +1459,7 @@ def wait_for_gateway_rollout_status(
             desired = deployment.spec.replicas or 1
             status = deployment.status
             if (
-                annotations.get("aibutler.dev/config-revision") != revision
+                annotations.get(CONFIG_REVISION_ANNOTATION) != revision
                 or (status.updated_replicas or 0) < desired
                 or (status.available_replicas or 0) < desired
             ):
@@ -1380,7 +1480,7 @@ def gateway_revision_is_active(apps: client.AppsV1Api, namespace: str, revision:
     for name in ("envoy", "litellm"):
         deployment = apps.read_namespaced_deployment(name, namespace)
         annotations = deployment.spec.template.metadata.annotations or {}
-        if annotations.get("aibutler.dev/config-revision") != revision:
+        if annotations.get(CONFIG_REVISION_ANNOTATION) != revision:
             return False
         desired = deployment.spec.replicas or 1
         status = deployment.status
@@ -1432,9 +1532,7 @@ def tenant_for_namespace(
         raise
 
 
-def validate_model_access_policy(
-    spec: dict[str, Any], tenant: dict[str, Any]
-) -> str | None:
+def validate_model_access_policy(spec: dict[str, Any], tenant: dict[str, Any]) -> str | None:
     """Return an error message when a policy exceeds the owning tenant's grants."""
     models = spec.get("modelNames") or []
     if not models:
@@ -1562,7 +1660,7 @@ def tenant_reconcile(spec: dict[str, Any], name: str, **_: Any) -> dict[str, Any
     }
 
 
-@kopf.on.delete("kmaas.aibutler.dev", "v1alpha1", "tenants")
+@kopf.on.delete("kmaas.aibutler.dev", "v1alpha1", "tenants", optional=False)
 def tenant_delete(name: str, spec: dict[str, Any], **_: Any) -> dict[str, Any]:
     if spec.get("deletionPolicy", "retain") != "delete":
         namespace = namespace_for_tenant(name)
@@ -1573,9 +1671,12 @@ def tenant_delete(name: str, spec: dict[str, Any], **_: Any) -> dict[str, Any]:
         except ApiException as exc:
             if exc.status != 404:
                 raise
-        return {"namespaceDeleted": False, "namespaceRetained": True}
-    deleted = delete_tenant_namespace(name, client.CoreV1Api())
-    return {"namespaceDeleted": deleted, "namespaceRetained": False}
+        result = {"namespaceDeleted": False, "namespaceRetained": True}
+    else:
+        deleted = delete_tenant_namespace(name, client.CoreV1Api())
+        result = {"namespaceDeleted": deleted, "namespaceRetained": False}
+    result["gateway"] = refresh_gateway_after_intent_change()
+    return result
 
 
 @kopf.on.create("kmaas.aibutler.dev", "v1alpha1", "modelservices")
@@ -1613,12 +1714,20 @@ def maasgateway_reconcile(body: dict[str, Any], **_: Any) -> dict[str, Any]:
     return {"ready": True, "gateways": results}
 
 
+@kopf.on.delete("kmaas.aibutler.dev", "v1alpha1", "maasgateways", optional=False)
+def maasgateway_delete(name: str, namespace: str, **_: Any) -> dict[str, Any]:
+    return cleanup_gateway_resources(
+        namespace or "aibutler-system",
+        name,
+        client.CoreV1Api(),
+        client.AppsV1Api(),
+    )
+
+
 @kopf.on.create("kmaas.aibutler.dev", "v1alpha1", "tenants")
 @kopf.on.update("kmaas.aibutler.dev", "v1alpha1", "tenants")
-@kopf.on.delete("kmaas.aibutler.dev", "v1alpha1", "tenants")
 @kopf.on.create("kmaas.aibutler.dev", "v1alpha1", "modelservices")
 @kopf.on.update("kmaas.aibutler.dev", "v1alpha1", "modelservices")
-@kopf.on.delete("kmaas.aibutler.dev", "v1alpha1", "modelservices")
 def refresh_gateway_after_intent_change(**_: Any) -> dict[str, Any]:
     custom_api = client.CustomObjectsApi()
     try:
@@ -1655,8 +1764,8 @@ def model_service_readiness_refresh(name: str, namespace: str, **_: Any) -> dict
     return result
 
 
-@kopf.on.delete("kmaas.aibutler.dev", "v1alpha1", "modelservices")
-def model_service_delete(name: str, namespace: str, **_: Any) -> None:
+@kopf.on.delete("kmaas.aibutler.dev", "v1alpha1", "modelservices", optional=False)
+def model_service_delete(name: str, namespace: str, **_: Any) -> dict[str, Any]:
     try:
         client.CustomObjectsApi().delete_namespaced_custom_object(
             "serving.kserve.io", "v1beta1", namespace, "inferenceservices", name
@@ -1664,6 +1773,7 @@ def model_service_delete(name: str, namespace: str, **_: Any) -> None:
     except ApiException as exc:
         if exc.status != 404:
             raise
+    return {"gateway": refresh_gateway_after_intent_change()}
 
 
 if __name__ == "__main__":
@@ -1693,9 +1803,7 @@ def tenant_quota_reconcile(
     return reconcile_tenant_quota(spec)
 
 
-@kopf.timer(
-    "kmaas.aibutler.dev", "v1alpha1", "modelaccesspolicies", interval=30, initial_delay=10
-)
+@kopf.timer("kmaas.aibutler.dev", "v1alpha1", "modelaccesspolicies", interval=30, initial_delay=10)
 def model_access_policy_status_refresh(
     name: str, namespace: str, spec: dict[str, Any], body: dict[str, Any], **_: Any
 ) -> dict[str, Any]:
@@ -1733,9 +1841,7 @@ def tenant_quota_status_refresh(
     return result
 
 
-@kopf.timer(
-    "kmaas.aibutler.dev", "v1alpha1", "maasgateways", interval=60, initial_delay=20
-)
+@kopf.timer("kmaas.aibutler.dev", "v1alpha1", "maasgateways", interval=60, initial_delay=20)
 def maasgateway_drift_reconcile(**_: Any) -> dict[str, Any]:
     """Periodically re-publish the gateway to heal drift.
 

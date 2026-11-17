@@ -28,7 +28,7 @@ Applications use stable inference entry points, while operators and tenant admin
 
 ![AIButler MaaS system architecture](diagrams/aibutler-architecture.png)
 
-The architecture and data-flow PNGs can be regenerated on macOS with `swift diagrams/render-diagrams.swift diagrams`.
+The architecture and data-flow PNGs can be regenerated on macOS from the repository root with `swift docs/diagrams/render-diagrams.swift docs/diagrams`.
 
 ## 4. Inference and Management Data Flow
 
@@ -47,7 +47,7 @@ The local implementation supports self-hosted KServe catalog backends and custom
 - **Self-hosted OpenAI-compatible model:** `Client -> Envoy -> LiteLLM -> KServe InferenceService -> runtime`.
 - **Non-LLM or custom API:** `Client -> Envoy -> KServe predictor/service` using an exact logical-model route.
 - **Mac-hosted runtime:** LiteLLM targets the KServe proxy Service; the proxy forwards to the host process. KServe manages the proxy Pod, not the Mac runtime or model files.
-- **Tenant authorization:** Envoy authz derives tenant/principal from the client credential, reads the published MaaSGateway catalog and tenant grants from a bounded background cache, and injects trusted tenant/logical-model headers. It does not synchronously call KMaaS on the inference path.
+- **Tenant authorization:** Envoy calls `gateway-auth` through ext_authz. That service derives tenant/principal from the client credential, reads the published MaaSGateway catalog, tenant grants, and access policies from a bounded background cache, reserves Redis quotas, and injects trusted tenant/logical-model headers. It does not synchronously call KMaaS on the inference path.
 
 ## 5. Reconciliation, Authorization, and Metering Flows
 
@@ -110,7 +110,7 @@ Every handler is idempotent: it reads current state, computes desired objects, a
 
 ## 6. Current Implementation Status
 
-See [`docs/IMPLEMENTATION_STATUS.md`](docs/IMPLEMENTATION_STATUS.md) for the verified local scope and non-claims. Current facts:
+See [`IMPLEMENTATION_STATUS.md`](IMPLEMENTATION_STATUS.md) for the verified local scope and non-claims. Current facts:
 
 - The Docker Desktop baseline and KServe v0.21.0 Standard controllers are installed and exercised on the local cluster; this does not certify compatibility across Kubernetes environments.
 - The shared `MaaSGateway/shared` resource is reconciled by KMaaS. The live revision is validated against both Envoy and LiteLLM Deployment revisions.
@@ -118,23 +118,24 @@ See [`docs/IMPLEMENTATION_STATUS.md`](docs/IMPLEMENTATION_STATUS.md) for the ver
 - Pod-to-host networking was validated: the KServe proxy reaches `host.docker.internal:8000`, where the host runtime serves the downloaded checkpoint.
 - Authorization derives the target from the trusted request path, rejects unknown endpoints/methods, filters model discovery by tenant grant, and enforces deny-by-default tenant membership. The control plane runs as separate least-privilege `kmaas-api` and `kmaas-operator` identities, and NetworkPolicy limits gateway-auth and model-backend access to the intended workloads.
 - Authentication supports OIDC/JWKS bearer tokens carrying tenant and role claims, with delegated tenant-owner/admin/model-developer/billing-viewer authorization. A dev-only in-cluster issuer is used for local validation; a production IdP is still required.
-- Distributed RPM/TPM and monthly token-budget circuit breakers use Redis shared across gateway replicas. The currency budget field remains informational; enforcement is token-based.
-- Usage is a tenant-scoped PostgreSQL ledger of gateway-observed request attempts, not an independent FinOps ledger, token billing system, or hard spend control.
+- Distributed RPM/TPM and monthly token-budget circuit breakers use Redis shared across gateway replicas. Currency budgets are check-only and can briefly overshoot.
+- Usage combines provider-reported token/cost rows ingested by the LiteLLM callback with gateway-observed request attempts. It is not a finalized invoice, independent FinOps ledger, or hard spend control.
 
 ## 7. Component Responsibilities
 
 | Component | Primary responsibilities | Should not be responsible for |
 | --- | --- | --- |
-| Envoy Unified API Gateway | Unified ingress; TLS and trusted identity context; model authorization/routing; generic local rate limit and connection cap; timeouts; circuit breaking; load balancing; metrics and access logs | Loading models, model lifecycle, or authoritative token billing |
-| LiteLLM Proxy | LLM, embedding, and compatible multimodal protocol adaptation; KMaaS-generated logical-model/backend mapping; self-hosted LLM routing through KServe; token-usage and model-cost signals | Bypassing KServe for self-hosted LLM runtimes; acting as the universal inference protocol for every non-LLM model or replacing the Kubernetes control plane |
+| Envoy Unified API Gateway | Unified ingress; credential mux and ext_authz integration; route selection; generic local rate limit and connection cap; timeouts; circuit breaking; load balancing; metrics and access logs | Loading models, model lifecycle, authenticating requests itself, or authoritative token billing |
+| gateway-auth (ext_authz service) | OIDC/JWKS and local static-token authentication; endpoint allowlist; tenant grant, published-model, and ModelAccessPolicy enforcement; Redis RPM/TPM/budget reservation; usage attribution; trusted-header and internal LiteLLM-key injection | Serving models, publishing gateway configuration, or owning the billing ledger |
+| LiteLLM Proxy | LLM, embedding, and compatible multimodal protocol adaptation; KMaaS-generated logical-model/backend mapping; self-hosted LLM routing through KServe; external-provider routes; token-usage and model-cost signals | Bypassing KServe for self-hosted LLM runtimes; acting as the universal inference protocol for every non-LLM model or replacing the Kubernetes control plane |
 | MaaSGateway (Envoy + LiteLLM) | First-party, KMaaS-managed inference data-plane product; one shared default installation and tenant-aware routes/policies; optional dedicated installation for an explicit high-isolation profile | Requiring tenants to deploy or configure gateway components; owning tenant desired state independently from KMaaS |
 | KMaaS API / Control Plane | Management APIs, tenant and model-catalog management, policy validation, MaaSGateway lifecycle/config publication, asynchronous operations, and audit | Synchronous decisions in the inference request hot path |
 | KMaaS Operator | Python Kubernetes Operator that watches platform CRDs and reconciles system MaaSGateway, namespaces, quotas, RBAC, network policies, model services, and versioned gateway configuration | Proxying inference traffic or implementing inference runtimes |
 | KServe | Deployment, discovery, health, and lifecycle management for Kubernetes InferenceServices; standardized model-serving experiments | Managing macOS host processes outside Kubernetes |
 | Model adapter / serving runtime | Exposing a runtime through a supported platform protocol; model-specific preprocessing, postprocessing, and health checks | Bypassing the Gateway's tenant authentication and policy entry point |
 | PostgreSQL | Platform metadata and configuration; selected LiteLLM usage storage; persistent audit/FinOps data | Serving as the tenant-authorization boundary merely through database connectivity |
-| Redis (optional) | Shared rate-limit counters, budget reservations, short-lived state, or queues that require atomic/low-latency shared state | Acting as the only copy of a non-reconstructible ledger |
-| Prometheus / Grafana / logs / traces | Observability for platform services, gateways, control plane, and inference services | Persistently collecting sensitive raw prompts, images, or files by default |
+| Redis | Shared RPM/TPM and spend-budget state across gateway replicas, plus short-lived atomic counters | Acting as the only copy of a non-reconstructible ledger |
+| Prometheus / Grafana / logs | Metrics, dashboards, alerts, and structured access logs for platform services, gateways, control plane, and inference services; distributed tracing remains target work | Persistently collecting sensitive raw prompts, images, or files by default |
 | Cloudflare (optional) | Edge DNS, WAF, Access, Tunnel, and other ingress functions; optionally an authorized model provider | Running arbitrary KServe clusters or general GPU/vLLM workloads |
 
 ## 8. Gateway Boundaries and Inference Protocols
@@ -185,7 +186,7 @@ Not every MaaS user needs a dedicated namespace or cluster. Support isolation pr
 | Tenant model workloads | `ModelService` CR in the tenant namespace | Operator creates a namespaced KServe `InferenceService`; KServe schedules the Pod | Shared platform models (`aibutler-models`) are not per-tenant isolated |
 | Usage and cost | PostgreSQL `aibutler.usage_events` keyed by `tenant_id` | Per-tenant token and cost reporting | Gateway-observed counts are separate from billing-grade rows |
 
-Tenants that need their own GPU capacity use a tenant-unique logical alias plus a dedicated node pool: a `ModelService` in `tenant-<name>` carries `nodeSelector`/`tolerations` and a GPU `resources` limit, and the Tenant sets `maxGpu` so the namespace quota caps accelerator requests. The catalog publishes e.g. `chat-marketing` pointing at that tenant's InferenceService, and only that tenant is granted it. See [`docs/TENANT_ISOLATION_OPTIONS.md`](docs/TENANT_ISOLATION_OPTIONS.md) for the documented evolution paths (shared alias with per-tenant backends, and dedicated gateways) with their trade-offs.
+Tenants that need their own GPU capacity use a tenant-unique logical alias plus a dedicated node pool: a `ModelService` in `tenant-<name>` carries `nodeSelector`/`tolerations` and a GPU `resources` limit, and the Tenant sets `maxGpu` so the namespace quota caps accelerator requests. The catalog publishes e.g. `chat-marketing` pointing at that tenant's InferenceService, and only that tenant is granted it. See [`TENANT_ISOLATION_OPTIONS.md`](TENANT_ISOLATION_OPTIONS.md) for the documented evolution paths (shared alias with per-tenant backends, and dedicated gateways) with their trade-offs.
 
 **Shared backend caveat:** the current catalog points at shared predictor Services in `aibutler-models`. Tenants are isolated logically (authorization, quota, usage, RBAC, network policy), but a shared predictor Pod serves every authorized tenant. Per-tenant model pods require a `ModelService` in `tenant-<name>` and, for strict isolation, a dedicated gateway/node-pool profile.
 
@@ -320,4 +321,4 @@ Use a consistent request/correlation ID and, where appropriate, controlled dimen
 
 ## 18. Repository Status
 
-This document combines the target architecture with the current local research implementation. Treat intended cloud/production capabilities separately from the verified scope summarized in `docs/IMPLEMENTATION_STATUS.md`. Executable configuration, pinned versions, and automated tests are the source of truth as the repository evolves.
+This document combines the target architecture with the current local research implementation. Treat intended cloud/production capabilities separately from the verified scope summarized in [`IMPLEMENTATION_STATUS.md`](IMPLEMENTATION_STATUS.md). Executable configuration, pinned versions, and automated tests are the source of truth as the repository evolves.

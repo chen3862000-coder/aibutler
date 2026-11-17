@@ -1,6 +1,6 @@
 # AIButler Agent Notes
 
-- `ARCHITECTURE.md` is the target architecture; `docs/IMPLEMENTATION_STATUS.md` records which parts of M0-M7 are actually implemented and live-tested. Keep planned capabilities separate from verified behavior.
+- `docs/ARCHITECTURE.md` is the target architecture; `docs/IMPLEMENTATION_STATUS.md` records which parts of M0-M7 are actually implemented and live-tested. Keep planned capabilities separate from verified behavior.
 - Python targets 3.12 and uses `uv`; run `uv sync --extra dev --extra embedding --extra vision`, `uv run pytest`, and `uv run ruff check .`. Kubernetes baseline renders with `kubectl kustomize deploy`; Envoy config should be validated using the pinned Envoy image (the HCM rejects unknown fields such as `request_headers_to_remove`).
 - AIButler targets multiple tenants and model types, not only LLMs. Envoy is the unified inference data-plane gateway; LiteLLM handles LLM/embedding and compatible multimodal routes; non-LLM or incompatible APIs may route directly to KServe/model adapters.
 - KMaaS is the independent management control plane; its Python Kubernetes Operator reconciles declared tenant/model intent and must not sit in the synchronous inference request path.
@@ -10,4 +10,4 @@
 - Do not configure private requests to fail over to external providers without explicit authorization. Provider-reported tokens are ingested by the LiteLLM callback into `aibutler.usage_events` with versioned pricing; gateway-observed request counts are separate and not billing-grade.
 - OIDC is validated against a JWKS URL; the in-cluster dev issuer (`/dev/oidc/*`) is enabled only via `KMAAS_DEV_OIDC_ENABLED=true` for local testing. Quotas use Redis keys under `q:<tenant>:<model>:*`.
 - Real inference currently exists for `chat-local` (Qwen 2.5 0.5B via vLLM-Metal behind the KServe host proxy) and `embedding-minilm` (MiniLM ONNX in KServe). `embedding-default` is still a deterministic fixture; the multimodal endpoint is a contract fixture; MobileNet requires the optional vision image and ONNX artifact. Do not describe fixtures as real inference.
-- See `ARCHITECTURE.md` for intended data/control planes, multi-tenancy, RBAC, model serving, metering, and deployment evolution; executable configuration takes precedence as the repository grows.
+- See `docs/ARCHITECTURE.md` for intended data/control planes, multi-tenancy, RBAC, model serving, metering, and deployment evolution; executable configuration takes precedence as the repository grows.
