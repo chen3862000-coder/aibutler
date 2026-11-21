@@ -235,6 +235,8 @@ def test_gateway_config_includes_only_tenant_granted_published_models():
     )
     config = yaml.safe_load(litellm_text)
     assert [entry["model_name"] for entry in config["model_list"]] == ["chat-alpha"]
+    assert config["general_settings"]["disable_spend_logs"] is False
+    assert config["general_settings"]["database_url"] == "os.environ/DATABASE_URL"
     assert revision
 
 
@@ -531,6 +533,13 @@ def test_publish_gateway_config_writes_versioned_config_before_rollout(monkeypat
         .env
         if env.name.startswith("AIBUTLER_PROVIDER_")
     ] == []
+    litellm_env = (
+        apps.patch_namespaced_deployment.call_args_list[1]
+        .args[2]
+        .spec.template.spec.containers[0]
+        .env
+    )
+    assert next(env.value for env in litellm_env if env.name == "DISABLE_SCHEMA_UPDATE") == "true"
     assert all(
         "aibutler.dev/config-revision" in call.args[2].spec.template.metadata.annotations
         for call in apps.patch_namespaced_deployment.call_args_list

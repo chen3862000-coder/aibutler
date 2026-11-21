@@ -39,11 +39,11 @@ spec:
       modelServiceRef: aibutler-models/mobilenet-demo
       enabled: true
   maxGpu: 1
-  tokensPerMinute: 6000
-  monthlyTokenBudget: 200000
+  tokensPerMinute: 250000
+  monthlyTokenBudget: 2000000
   allowedPrincipals:
     - local-dev
-  budgetUsdMonthly: 5
+  budgetUsdMonthly: 50
   maxPods: 20
   maxServices: 20
   maxPvcs: 10

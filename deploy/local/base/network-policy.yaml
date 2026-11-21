@@ -73,6 +73,9 @@ spec:
               app: litellm
         - podSelector:
             matchLabels:
+              app: litellm-migration
+        - podSelector:
+            matchLabels:
               app: gateway-auth
         - podSelector:
             matchLabels:

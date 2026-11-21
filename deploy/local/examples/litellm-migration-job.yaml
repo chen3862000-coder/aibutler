@@ -1,0 +1,29 @@
+# Opt-in only. Review and back up the shared database before creating this Job.
+# It must use the same LiteLLM version as the target deployment.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  generateName: litellm-migration-
+  namespace: aibutler-system
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 1800
+  template:
+    metadata:
+      labels:
+        app: litellm-migration
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: migrate
+          image: ghcr.io/berriai/litellm:v1.72.6-stable
+          imagePullPolicy: IfNotPresent
+          command: ["litellm", "--skip_server_startup"]
+          env:
+            - name: DISABLE_SCHEMA_UPDATE
+              value: "false"
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: aibutler-secrets
+                  key: DATABASE_URL

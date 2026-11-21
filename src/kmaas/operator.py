@@ -1291,7 +1291,9 @@ def publish_gateway_config(
                 item
                 for item in (container.env or [])
                 if not item.name.startswith("AIBUTLER_PROVIDER_")
+                and item.name != "DISABLE_SCHEMA_UPDATE"
             ]
+            base_env.append(client.V1EnvVar(name="DISABLE_SCHEMA_UPDATE", value="true"))
             for env_name, secret_ref in active_provider_secrets.items():
                 base_env.append(
                     client.V1EnvVar(

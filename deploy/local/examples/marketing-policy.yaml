@@ -13,8 +13,8 @@ metadata:
   namespace: tenant-marketing
 spec:
   # Gateway-enforced overrides; tenant CR values are the fallback.
-  tokensPerMinute: 6000
-  monthlyTokenBudget: 200000
+  tokensPerMinute: 250000
+  monthlyTokenBudget: 2000000
   maxRequestsPerMinute: 60
 ---
 apiVersion: kmaas.aibutler.dev/v1alpha1

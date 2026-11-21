@@ -87,6 +87,13 @@ data:
             annotations:
               summary: "Prometheus target {{ $labels.job }} is down"
               runbook: docs/RUNBOOK.md#target-down
+          - alert: LiteLLMUnavailable
+            expr: up{job="litellm"} == 0
+            for: 1m
+            labels: { severity: page }
+            annotations:
+              summary: LiteLLM is not reachable for inference traffic
+              runbook: docs/RUNBOOK.md#inference-errors
 ---
 apiVersion: v1
 kind: Service
