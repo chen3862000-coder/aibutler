@@ -53,13 +53,29 @@ The local implementation supports self-hosted KServe catalog backends and custom
 
 ### Operator runtime model
 
-The KMaaS Operator is a Kopf-based Python process that runs as `kmaas-operator` with its own ServiceAccount. It has three reconciliation triggers:
+The KMaaS Operator is a Kopf-based Python process that runs as `kmaas-operator` with its own ServiceAccount. Its reconciliation triggers are:
 
-- **Watches** on `Tenant`, `ModelService`, and `MaaSGateway` for create/update events.
-- **Timers** (10s) on each `ModelService` so KServe rollout progress refreshes status without spec changes.
+- **Watches** on `Tenant`, `ModelService`, `MaaSGateway`, `ModelAccessPolicy`, and `TenantQuota` for create/update events.
+- **Timers** on each `ModelService` (10s) to refresh KServe readiness, on `Tenant` / policy / quota resources (30s) to publish authoritative top-level status, and on `MaaSGateway` (60s) to heal configuration drift.
 - **Manual invocation** during development via `reconcile_all_gateways()`.
 
 Every handler is idempotent: it reads current state, computes desired objects, applies them, and writes conditions back. Kopf persists its progress as annotations on the watched object, which is why the operator needs `update`/`patch` on the platform CRs in addition to `/status`.
+
+### CR status and condition contract
+
+Each CRD exposes the Kubernetes `status` subresource and a typed `status.conditions` list-map keyed by condition `type`. Conditions use `type`, `status` (`True`, `False`, or `Unknown`), `reason`, `message`, `lastTransitionTime`, and `observedGeneration`. The operator preserves a condition's transition timestamp while its status is unchanged and updates `observedGeneration` as it processes new spec generations. Top-level fields such as `ready`, `reason`, revisions, and resource references remain concise compatibility summaries; conditions are the detailed status contract. Kopf's per-handler diagnostics are not a substitute for these top-level conditions.
+
+The condition types are resource-specific:
+
+| Resource | Conditions | Meaning |
+| --- | --- | --- |
+| `Tenant` | `Ready`, `ResourcesReady` | `Ready` is false when the tenant is disabled; `ResourcesReady` can still be true when quarantine controls were applied successfully. |
+| `ModelService` | `Ready` | Mirrors the managed KServe `InferenceService`: true when ready, unknown while pending, false when missing, disabled, or failed. KServe reason/message are surfaced when present. |
+| `MaaSGateway` | `ConfigValid`, `RolloutReady`, `Ready` | Separates configuration validation from Envoy/LiteLLM activation; aggregate `Ready` is true only when both Deployments serve the active revision. |
+| `ModelAccessPolicy` | `Ready` | Reports whether the policy references models/principals valid for the owning tenant and is enforced. |
+| `TenantQuota` | `Ready` | Reports whether the quota specification is valid and available to gateway enforcement. |
+
+For live inspection commands and transition interpretation, see [`VERIFY_TENANT_SETUP.md`](VERIFY_TENANT_SETUP.md).
 
 ### Tenant and ModelService reconciliation
 
@@ -70,7 +86,7 @@ Every handler is idempotent: it reads current state, computes desired objects, a
 3. The operator receives the watch event and validates the desired state.
 4. For a tenant it converges the namespace, `ResourceQuota`, ingress/egress `NetworkPolicy`, and the tenant developer `Role`/`RoleBinding`. Disabled tenants are quarantined with empty policies instead of deleting data.
 5. For a `ModelService` it creates or replaces the KServe `InferenceService` in the tenant namespace.
-6. It patches status (`ready`, `reason`, `observedGeneration`) so the API and users can see progress.
+6. It publishes resource-specific conditions plus summary fields (`ready`, `reason`, `observedGeneration`) so the API and users can see progress and failure stage.
 7. Tenant and ModelService changes also trigger a gateway refresh.
 
 ### Gateway publication and rollback
@@ -85,8 +101,8 @@ Every handler is idempotent: it reads current state, computes desired objects, a
 5. A revision hash covers the Envoy config, LiteLLM config, and callback, so any behavioural change rolls the workloads.
 6. Versioned ConfigMaps (`envoy-config-<rev>`, `litellm-config-<rev>`) are written **before** the Deployments are patched.
 7. Both Deployments are patched to project/mount that revision, then the operator waits for updated and available replicas to match.
-8. Only then does `MaaSGateway` report `Ready=True` with `activeRevision` and `lastGoodRevision`.
-9. If a patch or rollout fails, the previous ConfigMaps and Deployment templates are restored and a `Ready=False` condition records the reason. The last good revision keeps serving.
+8. Only then does `MaaSGateway` report `ConfigValid=True`, `RolloutReady=True`, and `Ready=True` with `activeRevision` and `lastGoodRevision`.
+9. If validation or rollout fails, conditions distinguish the failed stage, the previous Deployment templates are restored, and the last good revision keeps serving.
 
 ### Inference authorization
 
@@ -212,7 +228,7 @@ Introduce CRDs incrementally rather than over-abstracting early:
 
 Finalize CRD names and fields only after validating the target KServe version, Operator SDK, Envoy configuration-delivery mechanism, LiteLLM config/API support, and multi-cluster requirements. KMaaS should use a least-privilege Kubernetes identity and must not store provider secrets in plaintext. Resource creation, quota changes, role grants, model publication, gateway config activation/rollback, and tenant deletion should produce audit events.
 
-Gateway configuration reconciliation is explicit and staged: validate catalog/grant references and ready KServe predictors; render immutable revisioned Envoy/LiteLLM ConfigMaps; publish and update Deployment references; wait for both workloads to report the active revision; then mark `MaaSGateway` Ready. On validation or rollout failure, restore previous Deployment templates and retain/report the last good revision. The current implementation does not yet include a complete readiness-aware per-tenant status condition or a rehearsed failure/rollback drill, so these remain operational acceptance work. ConfigMap generation plus controlled Deployment rollout is the implemented local delivery mechanism; Envoy xDS and an external LiteLLM management API are not implemented.
+Gateway configuration reconciliation is explicit and staged: validate catalog/grant references and ready KServe predictors; render immutable revisioned Envoy/LiteLLM ConfigMaps; publish and update Deployment references; wait for both workloads to report the active revision; then mark `MaaSGateway` Ready. On validation or rollout failure, restore previous Deployment templates and retain/report the last good revision. The repository defines typed conditions for all five CRDs; the new condition contract and schema have unit and server-side dry-run coverage, while applying the updated CRDs/operator and inspecting live condition transitions remain local operational verification. A rehearsed failure/rollback drill also remains acceptance work. ConfigMap generation plus controlled Deployment rollout is the implemented local delivery mechanism; Envoy xDS and an external LiteLLM management API are not implemented.
 
 To support different deployment sizes and locations, avoid tightly coupling the control plane to one cloud provider's APIs. Initially, one KMaaS deployment can manage one cluster; multi-cluster registration, scheduling, and failure domains can be added later. If the control plane is unavailable, published data-plane routes should continue with the last validated configuration or fail closed according to policy; inference requests must not depend on a live KMaaS query.
 

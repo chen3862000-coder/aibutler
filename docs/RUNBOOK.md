@@ -28,7 +28,7 @@ echo "${#AIBUTLER_CLIENT_TOKEN}"      # 64 expected; 0 means env not loaded
 lsof -nP -iTCP:8000 -sTCP:LISTEN      # host runtime (vLLM-Metal / OMLX)
 kubectl get pods -n aibutler-models -l serving.kserve.io/inferenceservice=llm-host-proxy
 kubectl get maasgateway shared -n aibutler-system \
-  -o jsonpath='{.status.activeRevision} {.status.conditions[0].status}{"\n"}'
+  -o jsonpath='{.status.activeRevision}{" "}{range .status.conditions[?(@.type=="Ready")]}{.status}{"\n"}{end}'
 ```
 
 Re-run the call without `-s` (`-sS`) and with `-w '%{http_code} %{size_download}'`

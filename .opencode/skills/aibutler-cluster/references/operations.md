@@ -14,11 +14,10 @@ kubectl -n aibutler-models get pods
 
 If the stack is not installed, follow `docs/LOCAL_SETUP.md`; KServe is a separate cluster-wide installation described in `docs/KSERVE.md`.
 
-Optional port-forwards for the checks below:
+Envoy is exposed locally by the `envoy-local` LoadBalancer Service on `127.0.0.1:8080`; only the KMaaS API needs a port-forward:
 
 ```sh
 kubectl -n aibutler-system port-forward svc/kmaas 8081:8080 >/dev/null 2>&1 &
-kubectl -n aibutler-system port-forward svc/envoy 8080:8080 >/dev/null 2>&1 &
 set -a; . deploy/local/.env; set +a
 ```
 
@@ -51,12 +50,14 @@ kubectl -n tenant-marketing get modelservice,modelaccesspolicy,tenantquota
 
 Expected: the namespace exists; quota and baseline network policies exist; developer RBAC exists only when the tenant lists model-developer members.
 
-Readiness fields may be written both by Kopf per-handler status and by the top-level status fields. Prefer:
+Use the typed `status.conditions` entries as the authoritative reconciliation status. The
+top-level `ready` and `reason` fields remain concise compatibility summaries:
 
 ```sh
-kubectl get tenant marketing -o jsonpath='{.status.ready} {.status.reason}{"\n"}'
+kubectl get tenant marketing \
+  -o jsonpath='{range .status.conditions[*]}{.type}={.status} ({.reason}){"\n"}{end}'
 kubectl -n tenant-marketing get modelservice <name> \
-  -o jsonpath='ready={.status.ready} reason={.status.reason}{"\n"}'
+  -o jsonpath='{range .status.conditions[*]}{.type}={.status} ({.reason}){"\n"}{end}'
 ```
 
 ## 4. Catalog and grants
@@ -179,7 +180,7 @@ kubectl apply -f deploy/local/examples/marketing-policy.yaml
 sleep 15
 kubectl -n tenant-marketing get modelaccesspolicy,tenantquota
 kubectl -n tenant-marketing get modelaccesspolicy marketing-chat-only \
-  -o jsonpath='ready={.status.ready} reason={.status.reason}{"\n"}'
+  -o jsonpath='{range .status.conditions[*]}{.type}={.status} ({.reason}){"\n"}{end}'
 ```
 
 If a policy exists, newly granted models are denied until added to `spec.modelNames`.
@@ -247,7 +248,6 @@ sum(rate(aibutler_quota_denials_total[5m])) by (reason)
 
 ```sh
 pkill -f "port-forward svc/kmaas" 2>/dev/null || true
-pkill -f "port-forward svc/envoy" 2>/dev/null || true
 ```
 
 Do not delete namespaces or generated resources as a shortcut for a configuration error.

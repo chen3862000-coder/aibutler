@@ -16,14 +16,14 @@ Check:
 
 ```sh
 kubectl -n aibutler-system get pods -l app=envoy
-kubectl -n aibutler-system port-forward svc/envoy 8080:8080
+kubectl -n aibutler-system get svc envoy-local
 ```
 
 Causes and fixes:
 
 | Cause | Fix |
 | --- | --- |
-| No Envoy port-forward | Start `kubectl -n aibutler-system port-forward svc/envoy 8080:8080` |
+| LoadBalancer endpoint unavailable | Verify `envoy-local`; restart Docker Desktop; fall back to `kubectl port-forward svc/envoy 8080:8080` |
 | Envoy Pod not running | Inspect `kubectl -n aibutler-system describe pod -l app=envoy` |
 | Client hitting the wrong host/port | Use `http://127.0.0.1:8080` |
 | Empty token variable | Source `deploy/local/.env` and check non-empty |

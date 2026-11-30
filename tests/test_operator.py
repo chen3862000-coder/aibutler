@@ -1,3 +1,4 @@
+from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
@@ -11,14 +12,19 @@ from kmaas.operator import (
     delete_gateway_configmaps,
     delete_tenant_namespace,
     desired_tenant_resources,
+    gateway_config_status_error,
     gateway_revision_is_active,
     model_service_readiness,
+    model_service_status,
     namespace_for_tenant,
+    patch_policy_status,
     publish_gateway_config,
     reconcile_model_service,
     reconcile_tenant,
     resolve_gateway_services,
     restore_gateway_deployment,
+    tenant_status_refresh,
+    update_conditions,
     wait_for_gateway_rollout,
 )
 
@@ -183,7 +189,112 @@ def test_model_service_readiness_follows_kserve_condition():
         "ready": True,
         "inferenceService": "model",
         "reason": "Ready",
+        "message": "The KServe InferenceService is ready.",
+        "conditionStatus": "True",
     }
+
+
+def test_model_service_status_maps_provisioning_and_disabled_states_to_conditions():
+    api = Mock()
+    api.get_namespaced_custom_object.return_value = {"status": {"conditions": []}}
+
+    provisioning = model_service_status("model", "tenant-a", {}, api, 3)
+    assert provisioning["ready"] is False
+    assert provisioning["conditions"][0]["type"] == "Ready"
+    assert provisioning["conditions"][0]["status"] == "Unknown"
+    assert provisioning["conditions"][0]["reason"] == "Provisioning"
+    assert provisioning["conditions"][0]["observedGeneration"] == 3
+
+    disabled = model_service_status("model", "tenant-a", {"enabled": False}, api, 4)
+    assert disabled["conditions"][0]["status"] == "False"
+    assert disabled["conditions"][0]["reason"] == "Disabled"
+    api.get_namespaced_custom_object.assert_called_once()
+
+
+def test_condition_updates_preserve_transition_time_and_update_observed_generation():
+    first = update_conditions(None, [("Ready", "False", "Pending", "Starting", 1)])
+    repeated = update_conditions(first, [("Ready", "False", "Pending", "Still starting", 2)])
+    assert repeated[0]["lastTransitionTime"] == first[0]["lastTransitionTime"]
+    assert repeated[0]["observedGeneration"] == 2
+    transitioned = update_conditions(repeated, [("Ready", "True", "Ready", "Serving", 2)])
+    assert transitioned[0]["lastTransitionTime"] != repeated[0]["lastTransitionTime"]
+
+
+def test_policy_status_publishes_stable_condition_reason_and_diagnostic_message():
+    api = Mock()
+    patch_policy_status(
+        api,
+        "modelaccesspolicies",
+        "tenant-team-a",
+        "policy",
+        False,
+        "models not granted to tenant: private-model",
+        7,
+    )
+    status = api.patch_namespaced_custom_object_status.call_args.args[-1]["status"]
+    assert status["reason"] == "models not granted to tenant: private-model"
+    assert status["conditions"][0]["reason"] == "ValidationFailed"
+    assert status["conditions"][0]["message"] == status["reason"]
+    assert status["conditions"][0]["observedGeneration"] == 7
+
+
+def test_tenant_status_refresh_mirrors_conditions_without_overwriting_gateway(monkeypatch):
+    import kmaas.operator as operator
+
+    api = Mock()
+    monkeypatch.setattr(operator.client, "CustomObjectsApi", lambda: api)
+    conditions = [{"type": "Ready", "status": "True"}]
+    body = {
+        "status": {
+            "gateway": {"ready": True, "activeRevision": "rev-1"},
+            "tenant_reconcile": {
+                "ready": True,
+                "reason": "Ready",
+                "namespace": "tenant-team-a",
+                "observedGeneration": 2,
+                "conditions": conditions,
+            },
+        }
+    }
+    result = tenant_status_refresh("team-a", body)
+    assert result["conditions"] == conditions
+    patch = api.patch_cluster_custom_object_status.call_args.args[-1]
+    assert patch["status"]["conditions"] == conditions
+    assert "gateway" not in patch["status"]
+
+
+def test_gateway_error_status_separates_validation_from_rollout():
+    api = Mock()
+    api.get_namespaced_custom_object.return_value = {
+        "status": {"lastGoodRevision": "previous", "conditions": []}
+    }
+    gateway = {
+        "metadata": {"name": "shared", "namespace": "aibutler-system", "generation": 5}
+    }
+    gateway_config_status_error(gateway, ValueError("bad provider reference"), api)
+    status = api.patch_namespaced_custom_object_status.call_args.args[-1]["status"]
+    conditions = {condition["type"]: condition for condition in status["conditions"]}
+    assert status["lastGoodRevision"] == "previous"
+    assert conditions["ConfigValid"]["status"] == "False"
+    assert conditions["RolloutReady"]["status"] == "Unknown"
+    assert conditions["Ready"]["status"] == "False"
+
+
+def test_all_crds_define_conditions_as_a_type_keyed_list_map():
+    crd_dir = Path(__file__).parents[1] / "deploy" / "crds"
+    crds = list(crd_dir.glob("*.yaml"))
+    assert len(crds) == 5
+    for path in crds:
+        crd = yaml.safe_load(path.read_text())
+        version = crd["spec"]["versions"][0]
+        assert version["subresources"].get("status") == {}, path.name
+        schema = version["schema"]["openAPIV3Schema"]["properties"]["status"]
+        conditions = schema["properties"]["conditions"]
+        assert conditions["x-kubernetes-list-type"] == "map", path.name
+        assert conditions["x-kubernetes-list-map-keys"] == ["type"], path.name
+        item = conditions["items"]
+        assert item["properties"]["status"]["enum"] == ["True", "False", "Unknown"]
+        assert "lastTransitionTime" in item["required"]
 
 
 def test_gateway_config_includes_only_tenant_granted_published_models():
@@ -434,7 +545,30 @@ def test_model_service_not_found_reports_not_ready():
         "ready": False,
         "inferenceService": "model",
         "reason": "InferenceServiceNotFound",
+        "message": "The managed KServe InferenceService is missing.",
+        "conditionStatus": "False",
     }
+
+
+def test_model_service_readiness_propagates_kserve_failure_reason_and_message():
+    api = Mock()
+    api.get_namespaced_custom_object.return_value = {
+        "status": {
+            "conditions": [
+                {
+                    "type": "Ready",
+                    "status": "False",
+                    "reason": "RevisionFailed",
+                    "message": "Predictor did not become ready",
+                }
+            ]
+        }
+    }
+    result = model_service_readiness("model", "tenant-a", api)
+    assert result["ready"] is False
+    assert result["reason"] == "RevisionFailed"
+    assert result["message"] == "Predictor did not become ready"
+    assert result["conditionStatus"] == "False"
 
 
 def test_gateway_resolver_skips_disabled_catalog_model_and_unready_service():

@@ -38,6 +38,16 @@ scripts/start-host-runtime.sh          # vLLM-Metal, port 8000
 
 vLLM scans `*.safetensors` and fails on macOS AppleDouble `._*` files that the exFAT volume regenerates, so the script serves a clean APFS copy while the canonical weights stay under `/Volumes/ORICO/Models`.
 
+To enable OpenAI-compatible tool calling for Qwen2.5, restart the runtime with auto tool choice and the model-compatible parser:
+
+```sh
+AIBUTLER_HOST_ENABLE_AUTO_TOOL_CHOICE=1 \
+AIBUTLER_HOST_TOOL_CALL_PARSER=hermes \
+scripts/start-host-runtime.sh
+```
+
+vLLM rejects `tool_choice: "auto"` unless `--enable-auto-tool-choice` and `--tool-call-parser` are set. Qwen2.5 emits Hermes-style `<tool_call>` JSON, so the `hermes` parser is compatible. Envoy and LiteLLM pass the tool request through unchanged; no gateway configuration change is required.
+
 Stop the runtime with `pkill -f "vllm serve"` or `pkill -f "omlx serve"`.
 
 Build the real embedding image. Weights stay outside git via a named build context:
@@ -65,12 +75,25 @@ The host proxy reaches OMLX via `host.docker.internal:8000`; this was validated 
 2. `deploy/kustomization.yaml` creates the `marketing` Tenant. For other tenants, use the KMaaS Tenant API or apply a Tenant CR.
 3. Build the KMaaS image for the Docker Desktop node architecture and tag it as `aibutler/kmaas:dev`.
 4. Apply the CRDs and baseline with `kubectl apply -k deploy`.
-5. Port-forward Envoy: `kubectl -n aibutler-system port-forward svc/envoy 8080:8080`.
+5. Verify the stable local Envoy endpoint: `kubectl -n aibutler-system get svc envoy-local`. Docker Desktop maps this LoadBalancer Service to `http://127.0.0.1:8080`, so no Envoy port-forward is required.
 6. Port-forward KMaaS: `kubectl -n aibutler-system port-forward svc/kmaas 8081:8080`.
 7. Verify `GET http://127.0.0.1:8081/healthz` and call inference using the credential in the local Secret.
 8. Run `scripts/smoke-local.sh` for authenticated chat/embedding, denial, and tenant reconciliation checks.
 
+The local overlay includes `envoy-local` (type `LoadBalancer`). Docker Desktop exposes it on `127.0.0.1:8080` and keeps the host port stable when the Envoy Pod is replaced. The in-cluster `envoy` ClusterIP Service remains the Kubernetes-facing endpoint. If the LoadBalancer mapping is unavailable on another cluster, fall back to `kubectl -n aibutler-system port-forward svc/envoy 8080:8080`.
+
 KMaaS reconciles the `shared` MaaSGateway catalog with enabled Tenant model grants and ready KServe predictors. It generates versioned Envoy/LiteLLM ConfigMaps and updates both Deployments; it reports Ready only after both are available on the active revision. Check `MaaSGateway/shared` status and the `aibutler.dev/config-revision` Deployment annotations. `chat-kserve-demo` routes through the KServe mock predictor and returns a deterministic response, not an actual LLM. `chat-local` remains disabled until the host runtime and its KServe proxy are ready.
+
+LiteLLM and KMaaS share PostgreSQL, but LiteLLM serving pods have `DISABLE_SCHEMA_UPDATE=true`; they never run automatic Prisma schema updates during restart. Run schema migrations as a separate, manually triggered Job using the target LiteLLM image before a planned LiteLLM upgrade. Review the migrations and back up PostgreSQL first: the current LiteLLM startup schema-push behavior previously warned that it could drop a non-empty table. LiteLLM uses a startup probe and a zero-unavailable rolling update so an unready replacement does not take down its serving replica. Prometheus alerts if LiteLLM's scrape target stays unavailable for one minute.
+
+For a planned LiteLLM schema migration, review the target image's migrations and back up the database. The guarded runner creates the opt-in Job and blocks until it succeeds; continue with the deployment only after it exits successfully:
+
+```sh
+AIBUTLER_DB_BACKUP_CONFIRMED=true sh scripts/migrate-litellm.sh
+kubectl apply -k deploy
+```
+
+The runner refuses to start unless you explicitly confirm the database backup. A failed Job prints its logs and exits nonzero; do not roll out the target gateway image until it succeeds. Do not run it for routine restarts; it deliberately enables LiteLLM's schema update path for that one run.
 
 The baseline container does not install ONNX Runtime. The MobileNet adapter returns HTTP 503 until ONNX Runtime is installed and a compatible model is mounted at `/models/mobilenet-v2.onnx`. For actual MobileNet inference, build `docker build -f Dockerfile.vision -t aibutler/kmaas-vision:dev .`, provide that model through a tenant-scoped volume or artifact workflow, and update the MobileNet InferenceService image/mount. The multimodal endpoint is only a contract fixture and does not run Gemma or another vision model. `embedding-default` is also still a deterministic fixture; use `embedding-minilm` for real semantic embeddings.
 
@@ -124,7 +147,7 @@ An empty response with `curl -s` usually means the request never reached Envoy:
 
 | Symptom | Cause | Fix |
 | --- | --- | --- |
-| `curl: (7)` or empty body | no `kubectl port-forward svc/envoy 8080:8080` | start the forward in its own terminal |
+| `curl: (7)` or empty body | Docker Desktop or its `envoy-local` LoadBalancer mapping is unavailable | check `kubectl -n aibutler-system get svc envoy-local`; restart Docker Desktop; fall back to `kubectl port-forward svc/envoy 8080:8080` |
 | `token length: 0` | `.env` not sourced, or missing `AIBUTLER_CLIENT_TOKEN` | derive it from `AIBUTLER_CLIENT_TOKENS` |
 | `403` | token not in the Secret, or model not granted | restart `gateway-auth`; check `modelGrants` |
 | `429` | quota/budget breaker | wait for the minute window or inspect `TenantQuota` |
@@ -143,7 +166,7 @@ curl -s -X POST http://127.0.0.1:8081/dev/oidc/token \
 
 Use the returned `access_token` as the inference bearer. Roles: `tenant-owner`, `tenant-admin`, `model-developer`, `billing-viewer`, `tenant-viewer`, plus global `platform-admin`. To use a real IdP, set `OIDC_ISSUER`, `OIDC_AUDIENCE`, and `OIDC_JWKS_URL` on both `kmaas-api` and `gateway-auth`, and set `KMAAS_DEV_OIDC_ENABLED=false`.
 
-Quotas are shared through Redis. Configure `tokensPerMinute`, `monthlyTokenBudget`, and per-grant `maxRequestsPerMinute` on the Tenant CR. Denials return HTTP 429 with `tenant_rpm_exceeded`, `tenant_tpm_exceeded`, or `tenant_budget_exceeded`.
+Quotas are shared through Redis. Configure `tokensPerMinute`, `monthlyTokenBudget`, and per-grant `maxRequestsPerMinute` on the Tenant CR. The local `marketing` tenant allows 250,000 estimated tokens per minute for interactive agent work. Denials return HTTP 429 with `tenant_rpm_exceeded`, `tenant_tpm_exceeded`, or `tenant_budget_exceeded`.
 
 Billing-grade usage stores provider-reported tokens priced by the versioned `aibutler.pricing` table:
 
@@ -180,11 +203,11 @@ KServe is a separate cluster-wide installation. Review [`KSERVE.md`](KSERVE.md) 
 
 After installing KServe, apply the in-cluster examples with `kubectl apply -f deploy/kserve/model-examples.yaml -f deploy/kserve/mock-llm.yaml`. Once the Mac runtime is listening and Pod-to-host connectivity has been verified, apply `kubectl apply -f deploy/kserve/host-proxy.yaml`.
 
-The `MaaSGateway/shared` CR in `deploy/local/examples/maasgateway.yaml` is the published catalog. Add/disable a model there, then grant/revoke it with `spec.modelGrants` on a Tenant. KMaaS resolves ready KServe InferenceServices, generates versioned Envoy/LiteLLM configuration, and rolls both Deployments. It reports Ready only after both are available on the target revision. Check `status.conditions[type=Ready]`, `status.activeRevision`, and matching Deployment annotation `aibutler.dev/config-revision`. Do not edit generated `envoy-config-<revision>` or `litellm-config-<revision>` ConfigMaps manually.
+The `MaaSGateway/shared` CR in `deploy/local/examples/maasgateway.yaml` is the published catalog. Add/disable a model there, then grant/revoke it with `spec.modelGrants` on a Tenant. KMaaS resolves ready KServe InferenceServices, generates versioned Envoy/LiteLLM configuration, and rolls both Deployments. It reports Ready only after both are available on the target revision. Check the `ConfigValid`, `RolloutReady`, and aggregate `Ready` entries in `status.conditions`, `status.activeRevision`, and matching Deployment annotation `aibutler.dev/config-revision`. Do not edit generated `envoy-config-<revision>` or `litellm-config-<revision>` ConfigMaps manually.
 
 The host-proxy manifest expects `omlx serve ... --host 0.0.0.0 --port 8000 --api-key "$AIBUTLER_OMLX_API_KEY"` (or an equivalent OpenAI-compatible runtime). Model weights must already exist and the host firewall/network must permit Pod access; do not launch a download until disk and memory capacity are understood.
 
-The Tenant ModelService API exposes create/list/update/delete operations under `/v1/tenants/{tenant}/model-services`. Creating or updating a model service requires the logical model to be enabled in the Tenant CR; the Operator reconciles it to an InferenceService in the tenant namespace and publishes readiness at `ModelService.status.ready` / `status.reason`. These M0-M5 management mutations currently require the platform-admin token; tenant-owner/admin delegation is not implemented.
+The Tenant ModelService API exposes create/list/update/delete operations under `/v1/tenants/{tenant}/model-services`. Creating or updating a model service requires the logical model to be enabled in the Tenant CR; the Operator reconciles it to an InferenceService in the tenant namespace and publishes KServe readiness through `ModelService.status.conditions[type=Ready]` (`Unknown` while provisioning). Top-level `status.ready` / `status.reason` remain summary fields. These M0-M5 management mutations currently require the platform-admin token; tenant-owner/admin delegation is not implemented.
 
 ## Observability
 

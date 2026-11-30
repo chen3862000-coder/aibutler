@@ -10,11 +10,10 @@ Run commands from the repository root. Sections 1-8 are read-only; section 9 con
 - `deploy/local/.env` exists with local credentials (it is git-ignored).
 - The host LLM runtime is running if you want to exercise real chat inference.
 
-Optional port-forwards used below:
+Envoy is exposed locally by the `envoy-local` LoadBalancer Service on `127.0.0.1:8080`; only the KMaaS API needs a port-forward:
 
 ```sh
 kubectl -n aibutler-system port-forward svc/kmaas 8081:8080 >/dev/null 2>&1 &
-kubectl -n aibutler-system port-forward svc/envoy 8080:8080 >/dev/null 2>&1 &
 set -a; . deploy/local/.env; set +a
 ```
 
@@ -24,10 +23,10 @@ set -a; . deploy/local/.env; set +a
 kubectl get tenants.kmaas.aibutler.dev
 kubectl get tenant marketing -o yaml | sed -n '/^status:/,$p'
 kubectl get tenant marketing \
-  -o jsonpath='{.status.tenant_reconcile.ready} {.status.tenant_reconcile.namespace}{"\n"}'
+  -o jsonpath='{range .status.conditions[*]}{.type}={.status} ({.reason}){"\n"}{end}'
 ```
 
-Expected: `ready` is `true` and the namespace is `tenant-marketing`.
+Expected: `Ready=True`, `ResourcesReady=True`, and `status.namespace` is `tenant-marketing`.
 
 ## 2. Namespace and baseline controls
 
@@ -51,13 +50,13 @@ Expected:
 ```sh
 kubectl get modelservices.kmaas.aibutler.dev -A
 kubectl get modelservice chat-local -n tenant-marketing \
-  -o jsonpath='ready={.status.ready} reason={.status.reason}{"\n"}'
+  -o jsonpath='{range .status.conditions[*]}{.type}={.status} ({.reason}){"\n"}{end}'
 kubectl get inferenceservices -n tenant-marketing
 kubectl get pods -n tenant-marketing -o wide
 kubectl get modelservice chat-local -n tenant-marketing -o yaml | grep -A3 nodeSelector
 ```
 
-Expected: `status.ready` is `true`, the InferenceService is `READY`, and a scheduled ModelService shows its `nodeSelector`/`tolerations`.
+Expected: `Ready=True`, the InferenceService is `READY`, and a scheduled ModelService shows its `nodeSelector`/`tolerations`.
 
 ## 4. Catalog grants and gateway revision
 
@@ -67,7 +66,7 @@ kubectl get maasgateway shared -n aibutler-system \
 kubectl get tenant marketing \
   -o jsonpath='{range .spec.modelGrants[*]}{.name}{" enabled="}{.enabled}{"\n"}{end}'
 kubectl get maasgateway shared -n aibutler-system \
-  -o jsonpath='revision={.status.activeRevision} ready={.status.conditions[0].status}{"\n"}'
+  -o jsonpath='revision={.status.activeRevision}{"\n"}{range .status.conditions[*]}{.type}={.status} ({.reason}){"\n"}{end}'
 kubectl get deploy envoy litellm -n aibutler-system \
   -o jsonpath='{range .items[*]}{.metadata.name}{" rev="}{.spec.template.metadata.annotations.aibutler\.dev/config-revision}{" avail="}{.status.availableReplicas}{"\n"}{end}'
 ```
@@ -165,7 +164,7 @@ Disable and quarantine:
 ```sh
 kubectl patch tenant marketing --type merge -p '{"spec":{"enabled":false}}'
 kubectl get networkpolicy -n tenant-marketing -o yaml | grep -A3 'ingress: \[\]'
-kubectl get tenant marketing -o jsonpath='{.status.tenant_reconcile.ready}{"\n"}'   # false
+kubectl get tenant marketing -o jsonpath='{range .status.conditions[*]}{.type}={.status} ({.reason}){"\n"}{end}'
 ```
 
 Restore:
@@ -226,9 +225,68 @@ Cleanup:
 kubectl delete -f deploy/local/examples/marketing-policy.yaml
 ```
 
+## 11. CR status conditions
+
+To verify this source revision on the local Docker Desktop cluster, first publish
+the new CRD schemas and restart the operator with the rebuilt local image. This
+updates CRD definitions and restarts only the operator; it does not apply the
+whole stack or change model/tenant specs:
+
+```sh
+docker build -t aibutler/kmaas:dev .
+kubectl apply -f deploy/crds
+kubectl rollout restart deployment/kmaas-operator -n aibutler-system
+kubectl rollout status deployment/kmaas-operator -n aibutler-system
+```
+
+After the operator is ready, inspect each resource. Tenant and policy/quota
+status refresh can take up to about 30 seconds; ModelService readiness refresh
+is about 10 seconds. `MaaSGateway` reconciles on changes and periodically for
+drift repair. Replace the `<...>` placeholders below with names returned by
+the preceding list commands; ModelAccessPolicy and TenantQuota are optional.
+
+```sh
+kubectl get tenant marketing -o jsonpath='generation={.metadata.generation} observed={.status.observedGeneration}{"\n"}{range .status.conditions[*]}{.type}={.status} reason={.reason} observed={.observedGeneration} at={.lastTransitionTime} message={.message}{"\n"}{end}'
+
+kubectl get modelservices -n tenant-marketing
+kubectl get modelservice <model-service-name> -n tenant-marketing \
+  -o jsonpath='generation={.metadata.generation} observed={.status.observedGeneration}{"\n"}{range .status.conditions[*]}{.type}={.status} reason={.reason} observed={.observedGeneration} at={.lastTransitionTime} message={.message}{"\n"}{end}'
+
+kubectl get maasgateway shared -n aibutler-system \
+  -o jsonpath='generation={.metadata.generation} observed={.status.observedGeneration} revision={.status.activeRevision}{"\n"}{range .status.conditions[*]}{.type}={.status} reason={.reason} observed={.observedGeneration} at={.lastTransitionTime} message={.message}{"\n"}{end}'
+
+kubectl get modelaccesspolicy -n tenant-marketing
+kubectl get modelaccesspolicy <policy-name> -n tenant-marketing \
+  -o jsonpath='{range .status.conditions[*]}{.type}={.status} reason={.reason} observed={.observedGeneration} at={.lastTransitionTime} message={.message}{"\n"}{end}'
+
+kubectl get tenantquota -n tenant-marketing
+kubectl get tenantquota <quota-name> -n tenant-marketing \
+  -o jsonpath='{range .status.conditions[*]}{.type}={.status} reason={.reason} observed={.observedGeneration} at={.lastTransitionTime} message={.message}{"\n"}{end}'
+```
+
+Interpretation:
+
+- `True` means the condition is satisfied; `False` means it is not; `Unknown`
+  means reconciliation is pending or the state is not yet known.
+- Compare the resource `metadata.generation` with top-level
+  `status.observedGeneration` and the condition's `observedGeneration`. A
+  mismatch means the status may describe an older spec.
+- A ready Tenant has `Ready=True` and `ResourcesReady=True`. A disabled but
+  successfully quarantined Tenant intentionally has `Ready=False` and
+  `ResourcesReady=True`.
+- A provisioning ModelService can have `Ready=Unknown`; once KServe reports a
+  terminal failure, inspect its condition `reason` and `message`.
+- A healthy MaaSGateway has `ConfigValid=True`, `RolloutReady=True`, and
+  `Ready=True`; confirm `activeRevision` also matches both gateway Deployment
+  annotations as described above.
+- ModelAccessPolicy and TenantQuota are optional. If one is absent, there is no
+  status condition to inspect for it.
+- Use `kubectl get <resource> <name> -o yaml` if you want to inspect the full
+  condition objects and summary fields together. Avoid inducing failures by
+  changing live shared gateway or tenant specs just to test a `False` condition.
+
 ## Cleanup
 
 ```sh
 pkill -f "port-forward svc/kmaas" 2>/dev/null || true
-pkill -f "port-forward svc/envoy" 2>/dev/null || true
 ```

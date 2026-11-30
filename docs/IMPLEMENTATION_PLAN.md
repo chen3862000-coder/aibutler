@@ -164,6 +164,7 @@ This plan describes the staged target. M0-M7 now have a research implementation 
 - Platform-scoped `MaaSGateway` resource/status and automated shared Envoy/LiteLLM lifecycle in the system namespace.
 - Tenant-scoped model catalog/access/quota reconciliation into versioned Envoy authorization/routes and LiteLLM logical-model configuration.
 - Gateway config validation, activation, rollout health, last-known-good rollback, and tenant/model readiness conditions.
+- Typed status conditions on each CRD: `Tenant` (`Ready`, `ResourcesReady`), `ModelService` (`Ready`), `MaaSGateway` (`ConfigValid`, `RolloutReady`, `Ready`), `ModelAccessPolicy` (`Ready`), and `TenantQuota` (`Ready`), with observed-generation tracking.
 - Shared `MaaSGateway` reconciliation watches Tenant and ModelService changes, so route updates do not depend on users editing ConfigMaps or manually invoking a refresh.
 
 **Acceptance criteria:**

@@ -6,6 +6,7 @@ import logging
 import os
 import re
 import time
+from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -47,6 +48,53 @@ def namespace_for_tenant(name: str) -> str:
 
 def is_terminating(resource: dict[str, Any]) -> bool:
     return bool(resource.get("metadata", {}).get("deletionTimestamp"))
+
+
+def update_conditions(
+    existing: list[dict[str, Any]] | None,
+    updates: list[tuple[str, str, str, str, Any]],
+) -> list[dict[str, Any]]:
+    """Return Kubernetes-style conditions, preserving transition times and peers.
+
+    Each update is (type, status, reason, message, observed_generation). A
+    lastTransitionTime changes only when the condition's status changes.
+    """
+    conditions = copy.deepcopy(existing or [])
+    for condition_type, status, reason, message, generation in updates:
+        previous = next((item for item in conditions if item.get("type") == condition_type), {})
+        transition_time = previous.get("lastTransitionTime")
+        if not transition_time or previous.get("status") != status:
+            transition_time = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+        condition = {
+            **previous,
+            "type": condition_type,
+            "status": status,
+            "reason": reason[:256],
+            "message": message[:32768],
+            "lastTransitionTime": transition_time,
+        }
+        if generation is not None:
+            condition["observedGeneration"] = generation
+        conditions = [item for item in conditions if item.get("type") != condition_type]
+        conditions.append(condition)
+    return conditions
+
+
+def ready_condition(
+    ready: bool,
+    reason: str,
+    message: str,
+    generation: Any,
+    previous: list[dict[str, Any]] | None = None,
+    *,
+    condition_type: str = "Ready",
+    status: str | None = None,
+) -> list[dict[str, Any]]:
+    """Build a single Ready-style condition, optionally using Unknown status."""
+    return update_conditions(
+        previous,
+        [(condition_type, status or ("True" if ready else "False"), reason, message, generation)],
+    )
 
 
 def desired_tenant_resources(name: str, spec: dict[str, Any]) -> dict[str, dict[str, Any]]:
@@ -429,17 +477,73 @@ def model_service_readiness(
         )
     except ApiException as exc:
         if exc.status == 404:
-            return {"ready": False, "inferenceService": name, "reason": "InferenceServiceNotFound"}
+            return {
+                "ready": False,
+                "inferenceService": name,
+                "reason": "InferenceServiceNotFound",
+                "message": "The managed KServe InferenceService is missing.",
+                "conditionStatus": "False",
+            }
         raise
-    ready = any(
-        condition.get("type") == "Ready" and condition.get("status") == "True"
-        for condition in isvc.get("status", {}).get("conditions", [])
+    ready_condition_value = next(
+        (
+            condition
+            for condition in isvc.get("status", {}).get("conditions", [])
+            if condition.get("type") == "Ready"
+        ),
+        None,
+    )
+    kserve_status = (ready_condition_value or {}).get("status")
+    ready = kserve_status == "True"
+    reason = "Ready" if ready else (ready_condition_value or {}).get("reason")
+    if not reason:
+        reason = "Provisioning"
+    message = (ready_condition_value or {}).get("message") or (
+        "The KServe InferenceService is ready."
+        if ready
+        else "The KServe InferenceService is not ready yet."
     )
     return {
         "ready": ready,
         "inferenceService": name,
-        "reason": "Ready" if ready else "Provisioning",
+        "reason": reason,
+        "message": message,
+        "conditionStatus": kserve_status
+        if kserve_status in {"True", "False", "Unknown"}
+        else "Unknown",
     }
+
+
+def model_service_status(
+    name: str,
+    namespace: str,
+    spec: dict[str, Any],
+    custom_api: client.CustomObjectsApi,
+    generation: Any,
+    previous_conditions: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Build the ModelService summary and Ready condition from its intent/state."""
+    if not spec.get("enabled", True):
+        result = {
+            "ready": False,
+            "inferenceService": name,
+            "reason": "Disabled",
+            "message": "The ModelService is disabled.",
+            "conditionStatus": "False",
+        }
+    else:
+        result = model_service_readiness(name, namespace, custom_api)
+    condition_status = result.pop("conditionStatus")
+    result["observedGeneration"] = generation
+    result["conditions"] = ready_condition(
+        bool(result["ready"]),
+        str(result["reason"]),
+        str(result["message"]),
+        generation,
+        previous_conditions,
+        status=condition_status,
+    )
+    return result
 
 
 def reconcile_all_gateways(custom_api: client.CustomObjectsApi) -> list[dict[str, Any]]:
@@ -489,15 +593,32 @@ def reconcile_all_gateways(custom_api: client.CustomObjectsApi) -> list[dict[str
                 "reason": "Published",
                 "modelCount": len(spec.get("models", [])),
                 "message": "",
-                "conditions": [
-                    {
-                        "type": "Ready",
-                        "status": "True",
-                        "reason": "Published",
-                        "message": "Envoy and LiteLLM use this configuration revision.",
-                        "observedGeneration": gateway.get("metadata", {}).get("generation"),
-                    }
-                ],
+                "conditions": update_conditions(
+                    gateway.get("status", {}).get("conditions"),
+                    [
+                        (
+                            "ConfigValid",
+                            "True",
+                            "Validated",
+                            "Gateway configuration and referenced provider credentials are valid.",
+                            gateway.get("metadata", {}).get("generation"),
+                        ),
+                        (
+                            "RolloutReady",
+                            "True",
+                            "Published",
+                            "Envoy and LiteLLM use this configuration revision.",
+                            gateway.get("metadata", {}).get("generation"),
+                        ),
+                        (
+                            "Ready",
+                            "True",
+                            "Published",
+                            "Envoy and LiteLLM use this configuration revision.",
+                            gateway.get("metadata", {}).get("generation"),
+                        ),
+                    ],
+                ),
             }
         except Exception as exc:
             GATEWAY_PUBLISH.labels(result="failure").inc()
@@ -653,17 +774,40 @@ def gateway_config_status_error(
         "reason": ("ValidationFailed" if isinstance(error, ValueError) else "ReconcileFailed"),
         "lastGoodRevision": last_good,
         "message": str(error)[:512],
-        "conditions": [
-            {
-                "type": "Ready",
-                "status": "False",
-                "reason": "ValidationFailed"
-                if isinstance(error, ValueError)
-                else "ReconcileFailed",
-                "message": str(error)[:512],
-                "observedGeneration": gateway.get("metadata", {}).get("generation"),
-            }
-        ],
+        "conditions": update_conditions(
+            current.get("status", {}).get("conditions"),
+            [
+                (
+                    "ConfigValid",
+                    "False"
+                    if isinstance(error, ValueError)
+                    else "True"
+                    if isinstance(error, TimeoutError)
+                    else "Unknown",
+                    "ValidationFailed"
+                    if isinstance(error, ValueError)
+                    else "Validated"
+                    if isinstance(error, TimeoutError)
+                    else "ReconcileFailed",
+                    str(error)[:512],
+                    gateway.get("metadata", {}).get("generation"),
+                ),
+                (
+                    "RolloutReady",
+                    "False" if isinstance(error, TimeoutError) else "Unknown",
+                    "RolloutFailed" if isinstance(error, TimeoutError) else "ReconcileFailed",
+                    str(error)[:512],
+                    gateway.get("metadata", {}).get("generation"),
+                ),
+                (
+                    "Ready",
+                    "False",
+                    "ValidationFailed" if isinstance(error, ValueError) else "ReconcileFailed",
+                    str(error)[:512],
+                    gateway.get("metadata", {}).get("generation"),
+                ),
+            ],
+        ),
     }
     custom_api.patch_namespaced_custom_object_status(
         "kmaas.aibutler.dev",
@@ -1582,15 +1726,36 @@ def patch_policy_status(
     ready: bool,
     reason: str,
     generation: Any = None,
+    previous_conditions: list[dict[str, Any]] | None = None,
 ) -> None:
-    """Publish a single authoritative ready/reason view for policy CRs."""
+    """Publish a summary and standard Ready condition for policy CRs."""
+    condition_reason = (
+        "Enforced"
+        if ready
+        else "TenantNotFound"
+        if reason == "Owning tenant not found"
+        else "ValidationFailed"
+    )
     custom_api.patch_namespaced_custom_object_status(
         "kmaas.aibutler.dev",
         "v1alpha1",
         namespace,
         plural,
         name,
-        {"status": {"ready": ready, "reason": reason, "observedGeneration": generation}},
+        {
+            "status": {
+                "ready": ready,
+                "reason": reason,
+                "observedGeneration": generation,
+                "conditions": ready_condition(
+                    ready,
+                    condition_reason,
+                    reason if not ready else "Policy validation passed and the policy is enforced.",
+                    generation,
+                    previous_conditions,
+                ),
+            }
+        },
     )
 
 
@@ -1636,29 +1801,85 @@ def tenant_reconcile(spec: dict[str, Any], name: str, **_: Any) -> dict[str, Any
     Disabled tenants are quarantined with deny-all policies instead of deleting
     data; enabled tenants converge baseline resources and report readiness.
     """
-    if not spec.get("enabled", True):
-        namespace = namespace_for_tenant(name)
-        _apply_namespaced(client.CoreV1Api(), namespace)
-        _disable_tenant(namespace, client.NetworkingV1Api(), client.RbacAuthorizationV1Api())
-        return {
-            "ready": False,
-            "reason": "TenantDisabled",
-            "namespace": namespace,
-            "observedGeneration": _.get("body", {}).get("metadata", {}).get("generation"),
-        }
-    core = client.CoreV1Api()
-    namespace = reconcile_tenant(
-        name,
-        spec,
-        core,
-        client.NetworkingV1Api(),
-        client.RbacAuthorizationV1Api(),
-    )
+    body = _.get("body", {})
+    generation = body.get("metadata", {}).get("generation")
+    previous_conditions = body.get("status", {}).get("conditions", [])
+    namespace = namespace_for_tenant(name)
+    try:
+        if not spec.get("enabled", True):
+            _apply_namespaced(client.CoreV1Api(), namespace)
+            _disable_tenant(namespace, client.NetworkingV1Api(), client.RbacAuthorizationV1Api())
+            ready = False
+            reason = "TenantDisabled"
+            resources_reason = "Quarantined"
+            resources_message = "Tenant resources are present and deny-all controls are applied."
+        else:
+            namespace = reconcile_tenant(
+                name,
+                spec,
+                client.CoreV1Api(),
+                client.NetworkingV1Api(),
+                client.RbacAuthorizationV1Api(),
+            )
+            ready = True
+            reason = "Ready"
+            resources_reason = "Reconciled"
+            resources_message = (
+                "Tenant namespace, quota, network policies, and RBAC are reconciled."
+            )
+    except Exception as exc:
+        failure_conditions = update_conditions(
+            previous_conditions,
+            [
+                ("ResourcesReady", "False", "ReconcileFailed", str(exc)[:512], generation),
+                ("Ready", "False", "ReconcileFailed", str(exc)[:512], generation),
+            ],
+        )
+        try:
+            client.CustomObjectsApi().patch_cluster_custom_object_status(
+                "kmaas.aibutler.dev",
+                "v1alpha1",
+                "tenants",
+                name,
+                {
+                    "status": {
+                        "ready": False,
+                        "reason": "ReconcileFailed",
+                        "namespace": namespace,
+                        "observedGeneration": generation,
+                        "conditions": failure_conditions,
+                    }
+                },
+            )
+        except Exception:
+            logger.exception("tenant_status_update_failed", extra={"tenant": name})
+        raise
     return {
-        "ready": True,
-        "reason": "Ready",
+        "ready": ready,
+        "reason": reason,
         "namespace": namespace,
-        "observedGeneration": _.get("body", {}).get("metadata", {}).get("generation"),
+        "observedGeneration": generation,
+        "conditions": update_conditions(
+            previous_conditions,
+            [
+                (
+                    "ResourcesReady",
+                    "True",
+                    resources_reason,
+                    resources_message,
+                    generation,
+                ),
+                (
+                    "Ready",
+                    "True" if ready else "False",
+                    reason,
+                    "Tenant is enabled and reconciled."
+                    if ready
+                    else "Tenant is disabled and quarantined.",
+                    generation,
+                ),
+            ],
+        ),
     }
 
 
@@ -1684,17 +1905,51 @@ def tenant_delete(name: str, spec: dict[str, Any], **_: Any) -> dict[str, Any]:
 @kopf.on.create("kmaas.aibutler.dev", "v1alpha1", "modelservices")
 @kopf.on.update("kmaas.aibutler.dev", "v1alpha1", "modelservices")
 def model_service_reconcile(
-    name: str, namespace: str, spec: dict[str, Any], **_: Any
+    name: str, namespace: str, spec: dict[str, Any], body: dict[str, Any], **_: Any
 ) -> dict[str, Any]:
     """Kopf create/update handler that reconciles a ModelService to KServe.
 
     Reconciles the InferenceService and records readiness; a timer refreshes the
     status so KServe rollout progress is reflected without spec changes.
     """
-    result = reconcile_model_service(name, namespace, spec, client.CustomObjectsApi())
-    if not spec.get("enabled", True):
-        return {"ready": False, "inferenceService": name, "reason": "Disabled"}
-    response = model_service_readiness(name, namespace, client.CustomObjectsApi())
+    api = client.CustomObjectsApi()
+    try:
+        result = reconcile_model_service(name, namespace, spec, api)
+    except Exception as exc:
+        generation = body.get("metadata", {}).get("generation")
+        conditions = update_conditions(
+            body.get("status", {}).get("conditions", []),
+            [("Ready", "False", "ReconcileFailed", str(exc)[:512], generation)],
+        )
+        try:
+            api.patch_namespaced_custom_object_status(
+                "kmaas.aibutler.dev",
+                "v1alpha1",
+                namespace,
+                "modelservices",
+                name,
+                {
+                    "status": {
+                        "ready": False,
+                        "reason": "ReconcileFailed",
+                        "inferenceService": name,
+                        "message": str(exc)[:512],
+                        "observedGeneration": generation,
+                        "conditions": conditions,
+                    }
+                },
+            )
+        except Exception:
+            logger.exception("model_service_status_update_failed", extra={"model_service": name})
+        raise
+    response = model_service_status(
+        name,
+        namespace,
+        spec,
+        api,
+        body.get("metadata", {}).get("generation"),
+        body.get("status", {}).get("conditions", []),
+    )
     response["operation"] = result
     return response
 
@@ -1713,7 +1968,12 @@ def maasgateway_reconcile(body: dict[str, Any], **_: Any) -> dict[str, Any]:
     except Exception as exc:
         gateway_config_status_error(body, exc, custom_api)
         raise
-    return {"ready": True, "gateways": results}
+    ready = bool(results) and all(result.get("ready", False) for result in results)
+    return {
+        "ready": ready,
+        "reason": "Published" if ready else "ReconcileFailed",
+        "gateways": results,
+    }
 
 
 @kopf.on.delete("kmaas.aibutler.dev", "v1alpha1", "maasgateways", optional=False)
@@ -1748,7 +2008,15 @@ def model_service_readiness_refresh(name: str, namespace: str, **_: Any) -> dict
     per-handler diagnostics.
     """
     api = client.CustomObjectsApi()
-    result = model_service_readiness(name, namespace, api)
+    body = _.get("body", {})
+    result = model_service_status(
+        name,
+        namespace,
+        _.get("spec", {}),
+        api,
+        body.get("metadata", {}).get("generation"),
+        body.get("status", {}).get("conditions", []),
+    )
     api.patch_namespaced_custom_object_status(
         "kmaas.aibutler.dev",
         "v1alpha1",
@@ -1759,11 +2027,40 @@ def model_service_readiness_refresh(name: str, namespace: str, **_: Any) -> dict
             "status": {
                 "ready": result["ready"],
                 "reason": result["reason"],
-                "observedGeneration": _.get("body", {}).get("metadata", {}).get("generation"),
+                "observedGeneration": body.get("metadata", {}).get("generation"),
+                "inferenceService": result["inferenceService"],
+                "message": result["message"],
+                "conditions": result["conditions"],
             }
         },
     )
     return result
+
+
+@kopf.timer("kmaas.aibutler.dev", "v1alpha1", "tenants", interval=30, initial_delay=10)
+def tenant_status_refresh(name: str, body: dict[str, Any], **_: Any) -> dict[str, Any]:
+    """Publish the Tenant handler result at the standard top-level status path.
+
+    Kopf stores handler return values under per-handler status keys. This timer
+    mirrors the reconciliation result to `status.conditions` and summary fields,
+    without rerunning resource reconciliation or replacing the gateway summary.
+    """
+    handler_status = body.get("status", {}).get("tenant_reconcile", {})
+    if not handler_status:
+        return {}
+    status = {
+        key: handler_status[key]
+        for key in ("ready", "reason", "namespace", "observedGeneration", "conditions")
+        if key in handler_status
+    }
+    client.CustomObjectsApi().patch_cluster_custom_object_status(
+        "kmaas.aibutler.dev",
+        "v1alpha1",
+        "tenants",
+        name,
+        {"status": status},
+    )
+    return status
 
 
 @kopf.on.delete("kmaas.aibutler.dev", "v1alpha1", "modelservices", optional=False)
@@ -1793,7 +2090,20 @@ def model_access_policy_reconcile(
     after a handler returns and would drop a patch made inside the handler.
     """
     api = client.CustomObjectsApi()
-    return reconcile_model_access_policy(name, namespace, spec, api)
+    result = reconcile_model_access_policy(name, namespace, spec, api)
+    result["conditions"] = ready_condition(
+        bool(result["ready"]),
+        "Enforced"
+        if result["ready"]
+        else "TenantNotFound"
+        if result["reason"] == "Owning tenant not found"
+        else "ValidationFailed",
+        str(result["reason"]),
+        body.get("metadata", {}).get("generation"),
+        body.get("status", {}).get("conditions", []),
+    )
+    result["observedGeneration"] = body.get("metadata", {}).get("generation")
+    return result
 
 
 @kopf.on.create("kmaas.aibutler.dev", "v1alpha1", "tenantquotas")
@@ -1802,7 +2112,16 @@ def tenant_quota_reconcile(
     name: str, namespace: str, spec: dict[str, Any], body: dict[str, Any], **_: Any
 ) -> dict[str, Any]:
     """Validate TenantQuota on create/update; the gateway enforces it."""
-    return reconcile_tenant_quota(spec)
+    result = reconcile_tenant_quota(spec)
+    result["conditions"] = ready_condition(
+        bool(result["ready"]),
+        "Enforced" if result["ready"] else "ValidationFailed",
+        str(result["reason"]),
+        body.get("metadata", {}).get("generation"),
+        body.get("status", {}).get("conditions", []),
+    )
+    result["observedGeneration"] = body.get("metadata", {}).get("generation")
+    return result
 
 
 @kopf.timer("kmaas.aibutler.dev", "v1alpha1", "modelaccesspolicies", interval=30, initial_delay=10)
@@ -1820,6 +2139,7 @@ def model_access_policy_status_refresh(
         bool(result["ready"]),
         str(result["reason"]),
         body.get("metadata", {}).get("generation"),
+        body.get("status", {}).get("conditions", []),
     )
     return result
 
@@ -1839,6 +2159,7 @@ def tenant_quota_status_refresh(
         bool(result["ready"]),
         str(result["reason"]),
         body.get("metadata", {}).get("generation"),
+        body.get("status", {}).get("conditions", []),
     )
     return result
 
